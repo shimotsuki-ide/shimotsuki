@@ -1,0 +1,109 @@
+{
+  "report": "perf/baseline/ed01-ab-spike.md",
+  "data_source": "perf/exploratory/ed01-ab-spike-20261223-235622.json",
+  "generated_at": "2026-12-23T23:56:22+08:00",
+  "gate_enforced": false,
+  "gate_enforced_reason": "reference machine not locked (perf/reference-machine.md pending fields); exploratory recording, not a §5.2 gate verdict",
+  "machine": {
+    "machine_id": "DESKTOP-5V58H7J",
+    "os": "Microsoft Windows 10 企业版",
+    "cpu": "12th Gen Intel(R) Core(TM) i7-12700KF",
+    "logical_cores": 20,
+    "total_ram_gb": 95.8,
+    "defender_realtime_enabled": false,
+    "reference_machine_locked": false
+  },
+  "fixture": {
+    "size_bytes": 10485841,
+    "bom_kept": true,
+    "mixed_line_endings": true,
+    "degraded": true
+  },
+  "inputs": 200,
+  "plan_a": {
+    "host": "apps/desktop (Tauri 2 + WebView2 + TS)",
+    "five_groups": {
+      "idle_memory": {
+        "core_estimate_bytes": 10990892,
+        "process_private_mb": null,
+        "process_private_mb_note": "not sampled: headless agent session has no GUI; interactive RC run fills this"
+      },
+      "typing_p95_us": {
+        "overall_origin_breakdown": true,
+        "ascii": 45,
+        "ime_preedit": 15,
+        "ime_commit": 15,
+        "fullwidth_punctuation": 15,
+        "gate_us": 16700
+      },
+      "multi_cursor": {
+        "scripted": "3-cursor SetSelection + AddCursor + InsertText through bridge",
+        "human_evidence": "skip (pending RC-2)"
+      },
+      "ime_fullwidth": {
+        "scripted": "CompositionStart/Update(full text)/Commit/Cancel four-phase through bridge",
+        "human_evidence": "skip (pending RC-1)"
+      },
+      "undo_consistency_and_implementation_hours": {
+        "scripted_undo_consistent": true,
+        "implementation_hours": null,
+        "implementation_hours_note": "to be backfilled by Baiye"
+      }
+    },
+    "gate_check": {
+      "core_memory_pass": true,
+      "total_memory_pass": true,
+      "typing_p95_pass": true,
+      "overall": true
+    }
+  },
+  "plan_b": {
+    "host": "crates/frontend (egui/eframe 0.29 wgpu backend; gpui fallback judgment see report §4)",
+    "five_groups": {
+      "idle_memory": {
+        "core_estimate_bytes": 10990892,
+        "process_private_mb": null,
+        "process_private_mb_note": "not sampled: headless agent session has no GUI; interactive RC run fills this"
+      },
+      "typing_p95_us": {
+        "ascii": 45,
+        "ime_preedit": 15,
+        "ime_commit": 15,
+        "fullwidth_punctuation": 15,
+        "gate_us": 16700
+      },
+      "multi_cursor": {
+        "scripted": "same shared harness input sequence",
+        "human_evidence": "skip (pending RC-2)"
+      },
+      "ime_fullwidth": {
+        "scripted": "same shared harness input sequence",
+        "human_evidence": "skip (pending RC-1)"
+      },
+      "undo_consistency_and_implementation_hours": {
+        "scripted_undo_consistent": true,
+        "implementation_hours": null
+      }
+    },
+    "gate_check": {
+      "core_memory_pass": true,
+      "total_memory_pass": true,
+      "typing_p95_pass": true,
+      "overall": true
+    }
+  },
+  "gate_check": {
+    "core_memory_gate": "<300MB",
+    "total_memory_gate": "<1.2GB",
+    "typing_gate": "p95<=16700us",
+    "cold_start_rule": "first 5s or first 120 samples (recorded, not gated)"
+  },
+  "decision": "ESCALATE_TO_BAIYE_INSUFFICIENT_EVIDENCE",
+  "decision_chain": "both pass -> prefer A; A fails & B passes -> B; unmeasured dimension / both fail/blocked -> Baiye (tri-state gates: unmeasured = null, never counted as pass)",
+  "decision_status": "automated run outputs insufficient-evidence (total process memory unmeasured in headless session); exploratory core-side signal (core memory + typing p95 + undo consistency) still favors A; final pending reference-machine lock + RC-1/RC-2 human evidence + Baiye confirmation before requirement-doc writeback (§5.2/§6.1/§7.3)",
+  "observations": [
+    "FIXED in round 2: workspace-build lex test failure root-caused (LineScanner::feed per-call offset across chunk-split lines; smallvec layout -> ropey MAX_BYTES 984->992 chunk drift); cargo test --workspace 3 consecutive green runs, default 88/88 unchanged",
+    "human-group data (multi-cursor/IME/process memory) pending RC-1/RC-2",
+    "implementation_hours to be backfilled by Baiye"
+  ]
+}

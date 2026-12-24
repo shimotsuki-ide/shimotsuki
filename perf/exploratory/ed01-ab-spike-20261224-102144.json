@@ -1,0 +1,82 @@
+{
+    "generated_at":  "2026-12-24T10:21:44.3774886+08:00",
+    "machine":  {
+                    "machine_id":  "DESKTOP-5V58H7J",
+                    "os":  "Microsoft Windows 10 企业版",
+                    "cpu":  "12th Gen Intel(R) Core(TM) i7-12700KF",
+                    "logical_cores":  20,
+                    "total_ram_gb":  95.8,
+                    "defender_realtime_enabled":  false,
+                    "reference_machine_locked":  false
+                },
+    "gate_enforced":  false,
+    "fixture":  {
+                    "size_bytes":  10485841,
+                    "bom_kept":  true,
+                    "mixed_line_endings":  true
+                },
+    "inputs":  200,
+    "plan_a":  {
+                   "host":  "apps/desktop (Tauri 2 + WebView2 + TS)",
+                   "idle_memory":  null,
+                   "core_memory_report":  {
+                                              "rope_bytes":  10486128,
+                                              "lex_bytes":  62304,
+                                              "undo_bytes":  31219,
+                                              "total_core_estimate_bytes":  10990892,
+                                              "degraded":  true
+                                          },
+                   "typing_p95_us_by_origin":  {
+                                                   "ascii":  32,
+                                                   "ime_preedit":  13,
+                                                   "ime_commit":  14,
+                                                   "fullwidth":  13
+                                               },
+                   "multi_cursor":  "skip",
+                   "ime_fullwidth":  "skip",
+                   "undo_consistency":  true,
+                   "undo_human_evidence":  "skip",
+                   "implementation_hours":  0,
+                   "gate_check":  {
+                                      "core_memory_pass":  true,
+                                      "total_memory_pass":  null,
+                                      "typing_p95_pass":  true,
+                                      "overall":  "unknown"
+                                  }
+               },
+    "plan_b":  {
+                   "host":  "crates/frontend (egui/wgpu, gpui fallback judgment see spike report)",
+                   "idle_memory":  null,
+                   "core_memory_report":  {
+                                              "rope_bytes":  10486128,
+                                              "lex_bytes":  62304,
+                                              "undo_bytes":  31219,
+                                              "total_core_estimate_bytes":  10990892,
+                                              "degraded":  true
+                                          },
+                   "typing_p95_us_by_origin":  {
+                                                   "ascii":  32,
+                                                   "ime_preedit":  13,
+                                                   "ime_commit":  14,
+                                                   "fullwidth":  13
+                                               },
+                   "multi_cursor":  "skip",
+                   "ime_fullwidth":  "skip",
+                   "undo_consistency":  true,
+                   "undo_human_evidence":  "skip",
+                   "implementation_hours":  0,
+                   "gate_check":  {
+                                      "core_memory_pass":  true,
+                                      "total_memory_pass":  null,
+                                      "typing_p95_pass":  true,
+                                      "overall":  "unknown"
+                                  }
+               },
+    "gate_check":  {
+                       "core_memory_gate":  "\u003c300MB",
+                       "total_memory_gate":  "\u003c1.2GB",
+                       "typing_gate":  "p95\u003c=16700us"
+                   },
+    "decision":  "ESCALATE_TO_BAIYE_INSUFFICIENT_EVIDENCE",
+    "decision_chain":  "both pass -\u003e prefer A; A fails \u0026 B passes -\u003e B; both fail/blocked -\u003e Baiye"
+}
