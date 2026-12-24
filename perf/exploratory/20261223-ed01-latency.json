@@ -1,0 +1,82 @@
+﻿{
+    "generated_at":  "2026-12-23T21:30:12.8685569+08:00",
+    "machine":  {
+                    "machine_id":  "desktop-5v58h7j",
+                    "os":  "Microsoft Windows 10 企业版",
+                    "cpu":  "12th Gen Intel(R) Core(TM) i7-12700KF",
+                    "physical_cores":  12,
+                    "logical_cores":  20,
+                    "total_ram_gb":  95.8,
+                    "nvme_detected":  false,
+                    "defender_realtime_enabled":  false,
+                    "display":  "1080p 60Hz (manual confirmation required)",
+                    "reference_machine_locked":  false
+                },
+    "cargo_profile":  "release",
+    "fixture":  {
+                    "path":  "C:\\Users\\15807\\AppData\\Local\\Temp\\shimotsuki-ed01-10485760.cs",
+                    "size_bytes":  10485760,
+                    "bom":  true,
+                    "mixed_line_endings":  true
+                },
+    "input_mode":  "mixed",
+    "runs":  1,
+    "warmup_runs":  0,
+    "sample_count":  1000,
+    "cold_start_excluded":  120,
+    "cold_start_rule":  "first 5s or first 120 samples, whichever comes first (recorded, not gated)",
+    "gate_budget_us":  16700,
+    "gate_pass":  true,
+    "gate_enforced":  false,
+    "stats":  {
+                  "overall":  {
+                                  "count":  880,
+                                  "p50_us":  31,
+                                  "p95_us":  71,
+                                  "p99_us":  132,
+                                  "max_us":  652,
+                                  "over_budget_count":  0
+                              },
+                  "by_origin":  {
+                                    "Ascii":  {
+                                                  "count":  176,
+                                                  "p50_us":  31,
+                                                  "p95_us":  57,
+                                                  "p99_us":  158,
+                                                  "max_us":  183,
+                                                  "over_budget_count":  0
+                                              },
+                                    "ImePreedit":  {
+                                                       "count":  88,
+                                                       "p50_us":  14,
+                                                       "p95_us":  20,
+                                                       "p99_us":  78,
+                                                       "max_us":  78,
+                                                       "over_budget_count":  0
+                                                   },
+                                    "ImeCommit":  {
+                                                      "count":  88,
+                                                      "p50_us":  14,
+                                                      "p95_us":  34,
+                                                      "p99_us":  68,
+                                                      "max_us":  68,
+                                                      "over_budget_count":  0
+                                                  },
+                                    "FullwidthPunctuation":  {
+                                                                 "count":  88,
+                                                                 "p50_us":  14,
+                                                                 "p95_us":  24,
+                                                                 "p99_us":  44,
+                                                                 "max_us":  44,
+                                                                 "over_budget_count":  0
+                                                             }
+                                }
+              },
+    "memory_probe":  {
+                         "max_core_estimate_bytes":  11117965,
+                         "idle_budget_bytes":  314572800,
+                         "idle_30min_growth_pct":  null,
+                         "note":  "30-minute idle growth requires manual/RC-3 observation"
+                     },
+    "render_receipt":  "core_only samples; end-to-end render p95 requires RC-1 real frontend"
+}

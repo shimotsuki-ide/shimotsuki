@@ -1,0 +1,22 @@
+[package]
+name = "shimotsuki-core"
+version = "0.1.0"
+edition = "2021"
+description = "Shimotsuki editor core: rope text buffer and faithful file I/O"
+
+[dependencies]
+ropey = "1.6"
+thiserror = "2"
+sha2 = "0.10"
+notify = "8"
+unicode-segmentation = "1"
+regex = "1"
+# Optional serialization for the frontend command/event protocol (sub-5).
+# Only compiled when the "protocol" feature is enabled; default builds and
+# the 88 existing unit tests are unaffected.
+serde = { version = "1", features = ["derive"], optional = true }
+ts-rs = { version = "10", features = ["serde-compat"], optional = true }
+
+[features]
+default = []
+protocol = ["dep:serde", "dep:ts-rs"]

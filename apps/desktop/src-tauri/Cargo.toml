@@ -1,0 +1,19 @@
+[package]
+name = "shimotsuki-desktop"
+version = "0.1.0"
+edition = "2021"
+description = "Plan-A spike host: Tauri 2 shell around shimotsuki-core (Mutex<Document>)"
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+tauri = { version = "2", features = [] }
+# Protocol types must serialize across the WebView2 IPC boundary, so the
+# host enables core's optional "protocol" feature (serde derives).
+shimotsuki-core = { path = "../../../crates/core", features = ["protocol"] }
+serde_json = "1"
+
+[lib]
+name = "shimotsuki_desktop_lib"
+crate-type = ["staticlib", "cdylib", "rlib"]

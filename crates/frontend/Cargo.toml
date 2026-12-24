@@ -1,0 +1,21 @@
+[package]
+name = "shimotsuki-frontend"
+version = "0.1.0"
+edition = "2021"
+description = "Plan-B spike frontend: FrontendInputBridge (Rust) + minimal editor window"
+
+[dependencies]
+shimotsuki-core = { path = "../core" }
+# Plan-B UI framework (design.md: gpui preferred, egui fallback — feasibility
+# judgment recorded in perf/baseline/ed01-ab-spike.md §方案 B 可行性).
+# wgpu backend: glutin/glow build scripts fail on this machine (os error 87).
+eframe = { version = "0.29", default-features = false, features = [
+    "wgpu",
+    "default_fonts",
+    "accesskit",
+] }
+
+[dev-dependencies]
+# Golden corpus contract surface shared by both spike frontends (SC-3).
+shimotsuki-protocol = { path = "../protocol" }
+serde_json = { version = "1", features = ["preserve_order"] }

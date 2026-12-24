@@ -1,0 +1,19 @@
+[package]
+name = "shimotsuki-protocol"
+version = "0.1.0"
+edition = "2021"
+description = "EditorCommandProtocol: re-exported core protocol types, golden corpus and TS bindings"
+
+[dependencies]
+# Protocol types are the single source of truth in core; this crate enables
+# core's optional "protocol" feature (serde + ts-rs derives) and re-exports.
+shimotsuki-core = { path = "../core", features = ["protocol"] }
+
+[dev-dependencies]
+# Only used by contract tests; never enters core's default feature set.
+# preserve_order keeps Value::to_string in corpus file order so the
+# byte-equality round-trip compares against Rust declaration order.
+serde_json = { version = "1", features = ["preserve_order"] }
+# Trait handle for the ts-rs export test (core enables the derives via its
+# own optional dependency; versions must match).
+ts-rs = { version = "10", features = ["serde-compat"] }
