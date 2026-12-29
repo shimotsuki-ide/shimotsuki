@@ -1,0 +1,7 @@
+// A line comment of the JSON sample.
+{
+  "name": "hello",
+  "count": 42,
+  "enabled": true,
+  "extra": null
+}

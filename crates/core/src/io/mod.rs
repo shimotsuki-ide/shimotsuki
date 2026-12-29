@@ -12,6 +12,7 @@ use std::path::{Path, PathBuf};
 use thiserror::Error;
 
 use crate::buffer::LineEnding;
+use crate::highlight::theme::{HighlightSpanWire, ThemeMode, ThemePalette};
 use crate::edit::{
     BracketMatch, CursorRange, FindOptions, FoldRange, IndentDirection, LargeFileMode,
     LargeFilePolicy,
@@ -295,6 +296,17 @@ pub enum CoreCommand {
         first_visible_line: usize,
         visible_lines: usize,
     },
+    // —— sub-4a: theme slots and pull-based viewport highlight spans ——
+    QueryHighlightSpans {
+        first_line: usize,
+        line_count: usize,
+    },
+    SetTheme {
+        theme: ThemeMode,
+    },
+    SetHighlightEnabled {
+        enabled: bool,
+    },
 }
 
 /// Events emitted by Rust core to any frontend implementation.
@@ -367,6 +379,17 @@ pub enum CoreEvent {
     },
     FindResult { options: FindOptions, matches: Vec<Range<usize>>, total: usize, truncated: bool },
     BracketMatchResult { offset: usize, matched: Option<BracketMatch> },
+    // —— sub-4a: theme slots and pull-based viewport highlight spans ——
+    HighlightSpansReady {
+        first_line: usize,
+        last_line: usize,
+        spans: Vec<HighlightSpanWire>,
+        truncated: bool,
+    },
+    ThemeChanged {
+        theme: ThemeMode,
+        palette: ThemePalette,
+    },
 }
 
 pub(crate) fn io_error_code(err: &std::io::Error) -> IoErrorCode {
