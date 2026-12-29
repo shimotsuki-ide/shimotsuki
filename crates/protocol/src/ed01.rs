@@ -19,7 +19,7 @@ pub const COMMITTED_BINDINGS: &str = include_str!("../bindings/ed01.d.ts");
 /// fresh generation (the only sanctioned way to update it).
 pub const REGEN_ENV: &str = "SHIMOTSUKI_REGEN_BINDINGS";
 
-/// All 37 `CoreCommand` variants (design.md background §已落地代码取证).
+/// All 40 `CoreCommand` variants (design.md background §已落地代码取证).
 pub const COMMAND_VARIANTS: &[&str] = &[
     // sub-1
     "OpenFile",
@@ -64,9 +64,13 @@ pub const COMMAND_VARIANTS: &[&str] = &[
     "ReportRenderSubmitted",
     "QueryLatencyStats",
     "QueryViewportSlice",
+    // sub-4a: theme slots and pull-based viewport highlight spans
+    "QueryHighlightSpans",
+    "SetTheme",
+    "SetHighlightEnabled",
 ];
 
-/// All 18 `CoreEvent` variants.
+/// All 20 `CoreEvent` variants.
 pub const EVENT_VARIANTS: &[&str] = &[
     // sub-1
     "FileLoaded",
@@ -90,6 +94,9 @@ pub const EVENT_VARIANTS: &[&str] = &[
     "LatencyStatsReport",
     "FindResult",
     "BracketMatchResult",
+    // sub-4a: theme slots and pull-based viewport highlight spans
+    "HighlightSpansReady",
+    "ThemeChanged",
 ];
 
 #[cfg(test)]
@@ -97,7 +104,8 @@ mod tests {
     use super::*;
     use serde_json::Value;
     use shimotsuki_core::{
-        CoreCommand, CoreEvent, InputOrigin, MemoryBudgetReport, ViewportSlice,
+        CoreCommand, CoreEvent, HighlightSpanWire, InputOrigin, MemoryBudgetReport, RgbColor,
+        ThemeMode, ThemePalette, ThemeSlot, ViewportSlice,
     };
     use ts_rs::TS;
 
@@ -135,10 +143,10 @@ mod tests {
     #[test]
     fn corpus_counts_match_frozen_protocol() {
         let (commands, events) = parse_corpus();
-        assert_eq!(commands.len(), 37, "37 command samples required");
-        assert_eq!(events.len(), 18, "18 event samples required");
-        assert_eq!(COMMAND_VARIANTS.len(), 37);
-        assert_eq!(EVENT_VARIANTS.len(), 18);
+        assert_eq!(commands.len(), 40, "40 command samples required");
+        assert_eq!(events.len(), 20, "20 event samples required");
+        assert_eq!(COMMAND_VARIANTS.len(), 40);
+        assert_eq!(EVENT_VARIANTS.len(), 20);
     }
 
     #[test]
@@ -155,11 +163,11 @@ mod tests {
         expected_evt.sort();
         assert_eq!(
             cmd_names, expected_cmd,
-            "command corpus must cover exactly the 37 frozen variants"
+            "command corpus must cover exactly the 40 frozen variants"
         );
         assert_eq!(
             evt_names, expected_evt,
-            "event corpus must cover exactly the 18 frozen variants"
+            "event corpus must cover exactly the 20 frozen variants"
         );
     }
 
@@ -248,6 +256,13 @@ mod tests {
         InputOrigin::export_all_to(&dir)?;
         ViewportSlice::export_all_to(&dir)?;
         MemoryBudgetReport::export_all_to(&dir)?;
+        // sub-4a theme/span payload types (some are not direct enum fields,
+        // e.g. ThemeSlot and RgbColor inside ThemePalette.slots).
+        ThemeMode::export_all_to(&dir)?;
+        ThemeSlot::export_all_to(&dir)?;
+        RgbColor::export_all_to(&dir)?;
+        ThemePalette::export_all_to(&dir)?;
+        HighlightSpanWire::export_all_to(&dir)?;
 
         let mut names: Vec<String> = std::fs::read_dir(&dir)?
             .filter_map(|e| e.ok())

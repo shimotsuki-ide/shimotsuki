@@ -5,7 +5,7 @@
 //! the one-way generation chain with contract tests:
 //!
 //! 1. golden corpus (`bindings/golden_corpus.json`): one representative JSON
-//!    sample per `CoreCommand` (37) / `CoreEvent` (18) variant;
+//!    sample per `CoreCommand` (40) / `CoreEvent` (20) variant;
 //! 2. serde round-trip: every sample deserializes into the core type and
 //!    re-serializes byte-identically (compact canonical form);
 //! 3. ts-rs export: `bindings/ed01.d.ts` is regenerated from Rust types and
@@ -26,5 +26,6 @@ pub use shimotsuki_core::{
 // signatures; re-exported so frontends resolve the full `.d.ts` surface.
 pub use shimotsuki_core::{
     BracketMatch, BracketMatchStatus, BracketKind, CursorRange, FindOptions, FoldKind, FoldRange,
-    IndentDirection, MemoryBudgetReport, ViewportLine,
+    HighlightSpanWire, IndentDirection, MemoryBudgetReport, RgbColor, ThemeMode, ThemePalette,
+    ThemePalettes, ThemeSlot, ViewportLine,
 };

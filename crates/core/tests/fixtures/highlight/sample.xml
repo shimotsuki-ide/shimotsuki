@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- A comment of the XML sample. -->
+<!DOCTYPE note SYSTEM "note.dtd">
+<note id="1">
+  <to>Tove</to>
+</note>

@@ -11,6 +11,24 @@ sha2 = "0.10"
 notify = "8"
 unicode-segmentation = "1"
 regex = "1"
+# Syntax highlighting foundation (ED-02 sub-1).
+# `tree-sitter` is the single runtime; the six grammar crates only depend on
+# `tree-sitter-language`, so exactly one runtime ends up in the dependency tree.
+# `tree-sitter-md` is used on purpose: `tree-sitter-markdown` 0.7.1 would pull
+# in a second `tree-sitter` 0.19 runtime.
+tree-sitter = "0.27"
+tree-sitter-c-sharp = "0.25"
+tree-sitter-lua = "0.5"
+tree-sitter-cpp = "0.23"
+tree-sitter-json = "0.24"
+tree-sitter-xml = "0.7"
+tree-sitter-md = "0.5"
+# The reference implementation of the highlight adjudication (ED-02 sub-2).
+# It is a normal dependency (not an optional one) because it is the semantic
+# reference and the compile gate of the self-built highlight path. It depends
+# on the very same `tree-sitter` 0.27.3 runtime, so the dependency tree still
+# holds exactly one tree-sitter runtime.
+tree-sitter-highlight = "0.27"
 # Optional serialization for the frontend command/event protocol (sub-5).
 # Only compiled when the "protocol" feature is enabled; default builds and
 # the 88 existing unit tests are unaffected.
