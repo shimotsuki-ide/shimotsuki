@@ -1,0 +1,115 @@
+﻿{
+    "generated_at":  "2026-12-25T00:16:10.8977879+08:00",
+    "machine":  {
+                    "machine_id":  "desktop-5v58h7j",
+                    "os":  "Microsoft Windows 10 企业版",
+                    "cpu":  "12th Gen Intel(R) Core(TM) i7-12700KF",
+                    "physical_cores":  12,
+                    "logical_cores":  20,
+                    "total_ram_gb":  95.8,
+                    "nvme_detected":  false,
+                    "defender_realtime_enabled":  false,
+                    "display":  "1080p 60Hz (manual confirmation required)",
+                    "reference_machine_locked":  false
+                },
+    "cargo_profile":  "release",
+    "fixture":  {
+                    "path":  "C:\\Users\\15807\\AppData\\Local\\Temp\\shimotsuki-ed02-10485760.cs",
+                    "size_bytes":  10485760,
+                    "synthetic":  true,
+                    "note":  "synthetic C# fixture; the incremental path is measured on a smaller document because the parse of the ten megabyte document exceeds the budget of the full parse and raises the tier on purpose"
+                },
+    "runs":  3,
+    "warmup_runs":  1,
+    "sample_count":  400,
+    "gate_budget_us":  16700,
+    "highlight_delta_budget_us":  2000,
+    "gate_pass":  false,
+    "gate_enforced":  false,
+    "stats":  {
+                  "highlight_on":  {
+                                       "count":  200,
+                                       "p50_us":  14,
+                                       "p95_us":  425,
+                                       "p99_us":  546,
+                                       "max_us":  595,
+                                       "over_budget_count":  0
+                                   },
+                  "highlight_off":  {
+                                        "count":  200,
+                                        "p50_us":  16,
+                                        "p95_us":  390,
+                                        "p99_us":  667,
+                                        "max_us":  751,
+                                        "over_budget_count":  0
+                                    }
+              },
+    "highlight_delta":  {
+                            "p95_delta_us":  35,
+                            "measured_on":  "the same input sequence in both arms; the control arm holds the disabled tier"
+                        },
+    "highlight":  {
+                      "full_parse_micros":  3332293,
+                      "incremental_parse_micros":  53100,
+                      "viewport_parse_micros":  2808,
+                      "incremental_document_bytes":  1048658,
+                      "tier_after_full_parse":  "viewport",
+                      "escalations":  1,
+                      "core_total_bytes":  10920251,
+                      "highlight_total_bytes":  10485838,
+                      "combined_total_bytes":  21406089,
+                      "budget_bytes":  314572800,
+                      "within_budget":  true
+                  },
+    "per_language":  [
+                         {
+                             "language":  "csharp",
+                             "heap_delta_bytes":  5177,
+                             "tree_nodes":  37,
+                             "parse_micros":  33800,
+                             "tree_bytes":  2368,
+                             "span_bytes":  528
+                         },
+                         {
+                             "language":  "lua",
+                             "heap_delta_bytes":  3502,
+                             "tree_nodes":  41,
+                             "parse_micros":  558,
+                             "tree_bytes":  2624,
+                             "span_bytes":  408
+                         },
+                         {
+                             "language":  "cpp",
+                             "heap_delta_bytes":  5642,
+                             "tree_nodes":  32,
+                             "parse_micros":  35173,
+                             "tree_bytes":  2048,
+                             "span_bytes":  480
+                         },
+                         {
+                             "language":  "json",
+                             "heap_delta_bytes":  2373,
+                             "tree_nodes":  37,
+                             "parse_micros":  90,
+                             "tree_bytes":  2368,
+                             "span_bytes":  456
+                         },
+                         {
+                             "language":  "xml",
+                             "heap_delta_bytes":  3136,
+                             "tree_nodes":  30,
+                             "parse_micros":  308,
+                             "tree_bytes":  1920,
+                             "span_bytes":  480
+                         },
+                         {
+                             "language":  "markdown",
+                             "heap_delta_bytes":  1698,
+                             "tree_nodes":  23,
+                             "parse_micros":  3278,
+                             "tree_bytes":  1472,
+                             "span_bytes":  96
+                         }
+                     ],
+    "reference_machine_note":  "The reference machine is not locked; this data is exploratory and does not constitute a gate conclusion. The gate is not enforced on this machine (gate_enforced=false)."
+}

@@ -14,6 +14,12 @@ import { resolve } from "node:path";
 import { describe, expect, it } from "vitest";
 import type { CoreCommand, CoreEvent } from "../../../crates/protocol/bindings/ed01";
 import { FrontendInputBridge } from "./editor_input";
+import {
+  byteToUtf16Map,
+  pickInnermostSpan,
+  splitLineIntoColoredSegments,
+  utf8CharByteLength,
+} from "./main";
 
 // vitest runs with cwd = apps/desktop; corpus lives in the shared bindings dir.
 const corpusPath = resolve(
@@ -36,6 +42,7 @@ const COMMAND_VARIANTS = [
   "ReplaceAll", "ClearFind", "IndentLines", "InsertClosingBracket",
   "QueryBracketMatch", "JumpToMatchingBracket",
   "SetViewport", "ReportRenderSubmitted", "QueryLatencyStats", "QueryViewportSlice",
+  "QueryHighlightSpans", "SetTheme", "SetHighlightEnabled",
 ];
 
 const EVENT_VARIANTS = [
@@ -44,6 +51,7 @@ const EVENT_VARIANTS = [
   "CompositionStarted", "CompositionUpdated", "CompositionEnded",
   "FoldingChanged", "LargeFileModeChanged", "ViewportSliceReady",
   "FoldingDelta", "LatencyStatsReport", "FindResult", "BracketMatchResult",
+  "HighlightSpansReady", "ThemeChanged",
 ];
 
 function variantName(sample: unknown): string {
@@ -93,6 +101,35 @@ function validate(value: unknown, expected: string, path: string): void {
     validate(obj.head, "number", `${path}.head`);
     return;
   }
+  if (expected === "HighlightSpanWire") {
+    const obj = value as Record<string, unknown>;
+    expect(obj, path).toHaveProperty("start_byte");
+    expect(obj, path).toHaveProperty("end_byte");
+    expect(obj, path).toHaveProperty("slot");
+    validate(obj.start_byte, "number", `${path}.start_byte`);
+    validate(obj.end_byte, "number", `${path}.end_byte`);
+    validate(obj.slot, "string", `${path}.slot`);
+    return;
+  }
+  if (expected === "ThemePalette") {
+    const obj = value as Record<string, unknown>;
+    expect(obj, path).toHaveProperty("mode");
+    expect(obj, path).toHaveProperty("slots");
+    validate(obj.mode, "string", `${path}.mode`);
+    const slots = obj.slots as Record<string, unknown>;
+    expect(slots, `${path}.slots`).toBeTypeOf("object");
+    for (const [slot, rgb] of Object.entries(slots)) {
+      expect(typeof slot === "string", `${path}.slots key`).toBe(true);
+      const color = rgb as Record<string, unknown>;
+      expect(color, `${path}.slots.${slot}`).toHaveProperty("r");
+      expect(color, `${path}.slots.${slot}`).toHaveProperty("g");
+      expect(color, `${path}.slots.${slot}`).toHaveProperty("b");
+      validate(color.r, "number", `${path}.slots.${slot}.r`);
+      validate(color.g, "number", `${path}.slots.${slot}.g`);
+      validate(color.b, "number", `${path}.slots.${slot}.b`);
+    }
+    return;
+  }
   if (expected === "?") {
     return; // Option<T>/unknown payloads — presence checked by variant rules
   }
@@ -118,6 +155,9 @@ const COMMAND_SHAPES: Record<string, Array<[string, string]>> = {
   SetViewport: [["first_visible_line", "number"], ["visible_lines", "number"]],
   ReportRenderSubmitted: [["input_seq", "bigint"], ["timestamp_ns", "string"]],
   QueryViewportSlice: [["first_visible_line", "number"], ["visible_lines", "number"]],
+  QueryHighlightSpans: [["first_line", "number"], ["line_count", "number"]],
+  SetTheme: [["theme", "ThemeMode"]],
+  SetHighlightEnabled: [["enabled", "boolean"]],
 };
 
 const EVENT_SHAPES: Record<string, Array<[string, string]>> = {
@@ -137,6 +177,11 @@ const EVENT_SHAPES: Record<string, Array<[string, string]>> = {
   LatencyStatsReport: [["cold_start", "boolean"]],
   FindResult: [["total", "number"], ["truncated", "boolean"]],
   BracketMatchResult: [["offset", "number"]],
+  HighlightSpansReady: [
+    ["first_line", "number"], ["last_line", "number"],
+    ["spans", "Array<HighlightSpanWire>"], ["truncated", "boolean"],
+  ],
+  ThemeChanged: [["theme", "ThemeMode"], ["palette", "ThemePalette"]],
 };
 
 function checkShapes(
@@ -163,21 +208,21 @@ function checkShapes(
 }
 
 describe("plan-A golden corpus contract", () => {
-  it("covers exactly 37 commands and 18 events", () => {
-    expect(corpus.commands).toHaveLength(37);
-    expect(corpus.events).toHaveLength(18);
+  it("covers exactly 40 commands and 20 events", () => {
+    expect(corpus.commands).toHaveLength(40);
+    expect(corpus.events).toHaveLength(20);
   });
 
   it("commands match the frozen variant set and shapes", () => {
     checkShapes(corpus.commands, COMMAND_VARIANTS, COMMAND_SHAPES);
     const commands = corpus.commands as CoreCommand[];
-    expect(commands.length).toBe(37);
+    expect(commands.length).toBe(40);
   });
 
   it("events match the frozen variant set and shapes", () => {
     checkShapes(corpus.events, EVENT_VARIANTS, EVENT_SHAPES);
     const events = corpus.events as CoreEvent[];
-    expect(events.length).toBe(18);
+    expect(events.length).toBe(20);
   });
 
   it("samples survive a JS JSON round-trip byte-identically", () => {
@@ -351,5 +396,73 @@ describe("plan-A golden corpus contract", () => {
     sent.length = 0;
     await expect(bridge.reportRenderSubmitted("1700000000123456789")).resolves.toBeUndefined();
     expect(sent).toEqual([]);
+  });
+});
+
+describe("plan-A UTF-8↔UTF-16 highlight segmentation", () => {
+  // "a"(1) "b"(1) "中"(3) "文"(3) "，"(3) "😀"(4) = 15 UTF-8 bytes, 7 UTF-16 code units.
+  const text = "ab中文，😀";
+  const line = {
+    line: 0, start_byte: 100, end_byte: 115, line_ending: "Lf" as const, text,
+  };
+  const palette = {
+    mode: "Light" as const,
+    slots: {
+      string: { r: 180, g: 180, b: 180 },
+      "keyword.control": { r: 200, g: 200, b: 200 },
+      comment: { r: 150, g: 150, b: 150 },
+    },
+  };
+
+  it("computes UTF-8 code-point byte lengths and maps absolute byte offsets to UTF-16 indices", () => {
+    expect(utf8CharByteLength("a")).toBe(1);
+    expect(utf8CharByteLength("中")).toBe(3);
+    expect(utf8CharByteLength("，")).toBe(3);
+    expect(utf8CharByteLength("😀")).toBe(4);
+
+    const map = byteToUtf16Map(line);
+    expect([...map.entries()]).toEqual([
+      [100, 0], [101, 1], [102, 2], [105, 3], [108, 4], [111, 5], [115, 7],
+    ]);
+  });
+
+  it("picks the shortest covering span (innermost wins over parent)", () => {
+    const parent = { start_byte: 100, end_byte: 115, slot: "string" as const };
+    const child = { start_byte: 102, end_byte: 108, slot: "keyword.control" as const };
+    expect(pickInnermostSpan({ start_byte: 102, end_byte: 108 }, [parent, child])).toEqual(child);
+    expect(pickInnermostSpan({ start_byte: 100, end_byte: 102 }, [parent, child])).toEqual(parent);
+    expect(pickInnermostSpan({ start_byte: 0, end_byte: 1 }, [parent, child])).toBeNull();
+  });
+
+  it("splits ASCII / Chinese / fullwidth punctuation / 4-byte emoji with nested span attribution", () => {
+    const spans = [
+      { start_byte: 100, end_byte: 115, slot: "string" as const },
+      { start_byte: 102, end_byte: 108, slot: "keyword.control" as const },
+    ];
+    const segments = splitLineIntoColoredSegments(line, spans, palette);
+    expect(segments.map((s) => s.text).join("")).toBe(text);
+    expect(segments).toEqual([
+      { text: "ab", slot: "string", color: "rgb(180,180,180)" },
+      { text: "中文", slot: "keyword.control", color: "rgb(200,200,200)" },
+      { text: "，😀", slot: "string", color: "rgb(180,180,180)" },
+    ]);
+  });
+
+  it("clamps cross-line spans to the line window and falls back to plain text when palette lacks the slot", () => {
+    const crossLine = [{ start_byte: 90, end_byte: 120, slot: "comment" as const }];
+    expect(splitLineIntoColoredSegments(line, crossLine, palette)).toEqual([
+      { text, slot: "comment", color: "rgb(150,150,150)" },
+    ]);
+    // Missing palette color → plain text fallback; text preserved verbatim.
+    expect(splitLineIntoColoredSegments(line, crossLine, { mode: "Dark", slots: {} })).toEqual([
+      { text, slot: null, color: null },
+    ]);
+    // Empty palette / spans → plain text, matching the pre-highlight baseline.
+    expect(splitLineIntoColoredSegments(line, [], palette)).toEqual([
+      { text, slot: null, color: null },
+    ]);
+    expect(splitLineIntoColoredSegments(line, crossLine, null)).toEqual([
+      { text, slot: null, color: null },
+    ]);
   });
 });

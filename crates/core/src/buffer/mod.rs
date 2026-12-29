@@ -21,8 +21,67 @@ use crate::io::external_change::{ExternalChangeChoice, ExternalChangeDetector, F
 use crate::io::{io_error_code, CoreCommand, CoreEvent, FileIoError, IoErrorCode, IoStage, ReadOnlyReason};
 use crate::perf::{InputOrigin, LatencyRecorder, LatencyStats};
 
+use crate::highlight::degrade::{
+    HighlightBudgetReport, HighlightDegradePolicy, HighlightDegradeTier,
+};
+use crate::highlight::engine::Highlighter;
+use crate::highlight::language::LanguageRegistry;
+use crate::highlight::theme::{
+    HighlightSpanWire, ThemeMode, ThemePalette, ThemePalettes, ThemeSlot,
+};
+use crate::highlight::token::{HighlightDelta, HighlightSnapshot, HighlightSpan};
+
 pub use line_ending::{LineEnding, LineEndingMap};
 pub use rope::{TextBuffer, TextEdit, UTF8_BOM};
+
+/// §6.1: the memory budget of the Rust core (the core and the highlight
+/// together).
+pub const CORE_MEMORY_BUDGET_BYTES: usize = 300 * 1024 * 1024;
+
+/// The memory of the core and of the highlight, in the §6.1 vocabulary.
+///
+/// The report is the **combined** view that the section asks for: the
+/// existing core estimate (which does not know anything about the
+/// highlight) and the highlight estimate side by side.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HighlightMemoryReport {
+    /// The existing core estimate (the memory budget report of the editing
+    /// module, which does not contain the highlight).
+    pub core_total_bytes: usize,
+    /// The estimate of the highlight.
+    pub highlight_total_bytes: usize,
+    /// The sum of the two estimates: the real §6.1 figure of the Rust
+    /// core.
+    pub combined_total_bytes: usize,
+    /// The budget of §6.1.
+    pub budget_bytes: usize,
+    /// Whether the combined estimate stays inside the budget.
+    pub within_budget: bool,
+    /// Whether the document is in the degraded mode.
+    pub degraded: bool,
+}
+
+/// The `LargeFileModeChanged` event of a change of the highlight tier.
+///
+/// The event reuses the existing channel of the editing module: the reason
+/// tells the two apart ("the editor degrades a large file" and "the
+/// highlight degrades a large file").
+fn highlight_tier_event(
+    policy: LargeFilePolicy,
+    tier: HighlightDegradeTier,
+    reason: String,
+) -> CoreEvent {
+    CoreEvent::LargeFileModeChanged {
+        mode: match tier {
+            HighlightDegradeTier::Normal => LargeFileMode::Normal,
+            HighlightDegradeTier::Viewport | HighlightDegradeTier::Disabled => {
+                LargeFileMode::Degraded
+            }
+        },
+        policy,
+        reason,
+    }
+}
 
 /// Core-side document owning the buffer, disk baseline and watcher.
 ///
@@ -37,6 +96,9 @@ pub struct Document {
     current_command: Cell<&'static str>,
     write_lock: Mutex<()>,
     event_tx: Option<mpsc::Sender<CoreEvent>>,
+    highlighter: Highlighter,
+    theme_mode: ThemeMode,
+    palettes: ThemePalettes,
 }
 
 impl Document {
@@ -87,6 +149,11 @@ impl Document {
             is_readonly: buffer.is_readonly(),
             dominant_line_ending: buffer.line_ending_map().dominant(),
         });
+        let palettes = ThemePalettes::placeholder_set();
+        events.push(CoreEvent::ThemeChanged {
+            theme: ThemeMode::Light,
+            palette: palettes.for_mode(ThemeMode::Light),
+        });
         let policy = LargeFilePolicy::default();
         if policy.mode(bytes.len()) == LargeFileMode::Degraded {
             events.push(CoreEvent::LargeFileModeChanged {
@@ -101,6 +168,41 @@ impl Document {
         }
         let mut editor = EditController::new();
         editor.reset_for_reload_with_policy(&buffer, policy, bytes.len())?;
+        // The highlight engine gets its language from the file type. An
+        // unknown file type simply has no highlight at all.
+        let mut highlighter = Highlighter::new();
+        // The threshold of the highlight degradation is the threshold of the
+        // existing large file policy: it is injected here, so that the
+        // highlight module never holds a second threshold of its own.
+        let highlight_policy = HighlightDegradePolicy::new(policy.threshold_bytes);
+        highlighter.set_policy(highlight_policy);
+        highlighter.set_language(LanguageRegistry::resolve(&path));
+        // The tier of the highlight follows the size of the document: it is
+        // the same decision the editor makes, with the same threshold and
+        // the same number.
+        let tier = highlight_policy.tier_for_size(bytes.len());
+        let before = highlighter.effective_tier();
+        highlighter.set_tier(tier);
+        if highlighter.effective_tier() != before {
+            events.push(highlight_tier_event(
+                policy,
+                highlighter.effective_tier(),
+                format!(
+                    "highlight degrade tier: {} (file size {} bytes >= threshold {} bytes)",
+                    highlighter.effective_tier().as_str(),
+                    bytes.len(),
+                    policy.threshold_bytes
+                ),
+            ));
+        }
+        // A degraded document is never parsed as a whole: the full parse of a
+        // 10MB file costs seconds and would block the opening path. The
+        // viewport path answers the visible window instead.
+        if highlighter.reparse_all(&buffer).is_err() {
+            // The failure is stored inside the engine and is observable
+            // through `Document::last_highlight_error()`; opening a document
+            // never fails because its highlight could not be produced.
+        }
         Ok((
             Self {
                 buffer,
@@ -111,6 +213,9 @@ impl Document {
                 current_command: Cell::new("OpenFile"),
                 write_lock: Mutex::new(()),
                 event_tx: None,
+                highlighter,
+                theme_mode: ThemeMode::Light,
+                palettes,
             },
             events,
         ))
@@ -182,6 +287,21 @@ impl Document {
         self.policy
     }
 
+    /// The active theme mode (initially `Light`).
+    pub fn theme_mode(&self) -> ThemeMode {
+        self.theme_mode
+    }
+
+    /// The light/dark palette pair used by this document.
+    pub fn palettes(&self) -> &ThemePalettes {
+        &self.palettes
+    }
+
+    /// The palette of the currently active theme mode.
+    pub fn active_palette(&self) -> ThemePalette {
+        self.palettes.for_mode(self.theme_mode)
+    }
+
     pub fn large_file_mode(&self) -> LargeFileMode {
         self.policy.mode(self.buffer.len_bytes())
     }
@@ -210,8 +330,194 @@ impl Document {
     }
 
     /// Bounded idle-frame work (never called from `execute` or `save_file`).
+    ///
+    /// The highlight engine is driven from the same idle step: the syntax
+    /// tree is refreshed and the spans of the affected lines are recomputed
+    /// here and **not** in the input path.
     pub fn run_idle_step(&mut self) -> Result<usize, FileIoError> {
-        Ok(self.editor.run_idle_step(&self.buffer))
+        let editor_work = self.editor.run_idle_step(&self.buffer);
+        let before = self.highlighter.effective_tier();
+        let highlight_work = self.highlighter.run_idle_step(&self.buffer);
+        let after = self.highlighter.effective_tier();
+        if after != before {
+            // The idle step does not return an event stream: the event goes
+            // through the existing channel of the document, exactly like the
+            // events of the error path.
+            let event = highlight_tier_event(self.policy, after, self.highlight_escalation_reason());
+            self.emit(&[event]);
+        }
+        Ok(editor_work + highlight_work)
+    }
+
+    /// The complete highlight snapshot of the document (`None` = no
+    /// highlight: unknown file type or not parsed yet).
+    pub fn highlight_snapshot(&self) -> Option<HighlightSnapshot> {
+        self.highlighter.snapshot()
+    }
+
+    /// The highlight spans of a line window (for the viewport pull).
+    pub fn highlight_spans_in_lines(&self, first_line: usize, line_count: usize) -> Vec<HighlightSpan> {
+        self.highlighter.spans_in_lines(first_line, line_count)
+    }
+
+    /// Take the highlight changes accumulated since the last call.
+    pub fn take_highlight_delta(&mut self) -> Option<HighlightDelta> {
+        self.highlighter.take_delta()
+    }
+
+    /// Whether the highlight of the document is outdated.
+    pub fn is_highlight_stale(&self) -> bool {
+        self.highlighter.is_stale()
+    }
+
+    /// The **effective** tier of the highlight degradation.
+    ///
+    /// The value is the one the engine acts on: the more conservative of the
+    /// automatic tier and of the user override.
+    pub fn highlight_degrade_tier(&self) -> HighlightDegradeTier {
+        self.highlighter.effective_tier()
+    }
+
+    /// The **automatic** tier of the highlight degradation.
+    ///
+    /// The value is driven by the budget and by the parse time; it only
+    /// moves into the more conservative direction inside a session.
+    pub fn highlight_auto_tier(&self) -> HighlightDegradeTier {
+        self.highlighter.auto_tier()
+    }
+
+    /// The **user** override of the highlight degradation (`None` = not
+    /// overridden).
+    pub fn highlight_user_tier(&self) -> Option<HighlightDegradeTier> {
+        self.highlighter.user_tier()
+    }
+
+    /// The memory and the duration of the highlight.
+    pub fn highlight_budget_report(&self) -> HighlightBudgetReport {
+        let observation = self.highlighter.budget_observation();
+        let highlight_total_bytes = self.highlighter.highlight_total_bytes();
+        let budget_bytes = self.highlighter.policy().budget_bytes;
+        HighlightBudgetReport {
+            tier: self.highlighter.effective_tier(),
+            auto_tier: self.highlighter.auto_tier(),
+            user_tier: self.highlighter.user_tier(),
+            document_bytes: self.buffer.len_bytes(),
+            threshold_bytes: self.highlighter.policy().threshold_bytes,
+            budget_bytes,
+            text_snapshot_bytes: self.highlighter.text_snapshot_bytes(),
+            tree_bytes: self.highlighter.tree_bytes(),
+            span_bytes: self.highlighter.span_bytes(),
+            query_bytes: self.highlighter.query_bytes(),
+            live_parsers: observation.live_parsers,
+            highlight_total_bytes,
+            within_budget: highlight_total_bytes <= budget_bytes,
+            last_full_parse_micros: self.highlighter.last_full_parse_micros(),
+            last_viewport_parse_micros: self.highlighter.last_viewport_parse_micros(),
+            escalations: self.highlighter.escalations(),
+            per_language: self.highlighter.per_language_memory(),
+        }
+    }
+
+    /// The memory of the core and of the highlight together (§6.1).
+    pub fn highlight_and_core_memory_report(&self) -> HighlightMemoryReport {
+        let core_total_bytes = self.memory_budget_report().total_core_estimate_bytes;
+        let highlight_total_bytes = self.highlighter.highlight_total_bytes();
+        let combined_total_bytes = core_total_bytes + highlight_total_bytes;
+        HighlightMemoryReport {
+            core_total_bytes,
+            highlight_total_bytes,
+            combined_total_bytes,
+            budget_bytes: CORE_MEMORY_BUDGET_BYTES,
+            within_budget: combined_total_bytes <= CORE_MEMORY_BUDGET_BYTES,
+            degraded: self.large_file_mode() == LargeFileMode::Degraded,
+        }
+    }
+
+    /// The last error of the highlight.
+    ///
+    /// The error of a parse is never swallowed: it stays observable here
+    /// until it is cleared or until the next successful parse.
+    pub fn last_highlight_error(&self) -> Option<&crate::highlight::HighlightError> {
+        self.highlighter.last_error()
+    }
+
+    /// Inject one controlled failure into the next highlight operation, for
+    /// tests only. The failure travels through the real error path of the
+    /// engine and lands in `last_highlight_error()`.
+    #[cfg(test)]
+    pub(crate) fn inject_next_highlight_error_for_test(
+        &mut self,
+        err: crate::highlight::HighlightError,
+    ) {
+        self.highlighter.inject_next_error(err);
+    }
+
+    /// Explicitly clear the error of the highlight, for tests only.
+    #[cfg(test)]
+    pub(crate) fn clear_highlight_error_for_test(&mut self) {
+        self.highlighter.clear_error();
+    }
+
+    /// Set the **user** override of the highlight degradation.
+    ///
+    /// The effective tier is the more conservative of the automatic tier and
+    /// of the override: the user can never pull the engine back into a more
+    /// aggressive tier than the budget allows — an automatic tier of
+    /// `viewport` clamps a request for `normal` to `viewport`. "Switch the
+    /// highlight on again" is the same call with `None`: the effective tier
+    /// returns to the automatic tier (which is **not** necessarily the
+    /// normal tier).
+    ///
+    /// The returned value carries the events of an **actual** change of the
+    /// effective tier; a request that was clamped and changed nothing
+    /// returns an empty vector.
+    pub fn set_highlight_tier(&mut self, tier: Option<HighlightDegradeTier>) -> Vec<CoreEvent> {
+        let before = self.highlighter.effective_tier();
+        self.highlighter.set_user_tier(tier);
+        let after = self.highlighter.effective_tier();
+        if before == after {
+            return Vec::new();
+        }
+        let reason = format!("highlight user override: {}", after.as_str());
+        let mut events = vec![highlight_tier_event(self.policy, after, reason)];
+        // A tier switch is a user-visible action: the highlight of the
+        // document must come back immediately, without waiting for the next
+        // viewport command. The disabled tier produces no highlight at all
+        // and therefore triggers no parse.
+        let auto_before = self.highlighter.auto_tier();
+        match after {
+            HighlightDegradeTier::Viewport => self.refresh_highlight_viewport(None),
+            HighlightDegradeTier::Normal => {
+                if self.highlighter.reparse_all(&self.buffer).is_err() {
+                    // The failure is stored inside the engine and is
+                    // observable through `last_highlight_error()`; a user
+                    // switch never fails because the highlight could not be
+                    // produced.
+                }
+            }
+            HighlightDegradeTier::Disabled => {}
+        }
+        if self.highlighter.auto_tier() != auto_before
+            && self.highlighter.effective_tier() != after
+        {
+            // The re-parse raised the automatic tier: report the resulting
+            // effective tier with the budget reason so that the frontend is
+            // not left with a stale view of the tier.
+            events.push(highlight_tier_event(
+                self.policy,
+                self.highlighter.effective_tier(),
+                self.highlight_escalation_reason(),
+            ));
+        }
+        events
+    }
+
+    /// Remove the user override of the highlight degradation.
+    ///
+    /// The call is the same as `set_highlight_tier(None)`: the effective
+    /// tier returns to the automatic tier.
+    pub fn clear_highlight_tier_override(&mut self) -> Vec<CoreEvent> {
+        self.set_highlight_tier(None)
     }
 
     /// Build a bounded viewport slice without allocating a full-buffer String.
@@ -310,29 +616,127 @@ impl Document {
     }
 
     pub fn apply_edit(&mut self, edit: TextEdit) -> Result<Vec<CoreEvent>, FileIoError> {
-        match self
+        let result = match self
             .editor
             .apply_single(&mut self.buffer, edit, EditOrigin::Typing, None)
         {
             Ok(events) => Ok(self.finish_ok(events)),
             Err(err) => Err(self.finish_err(err, Vec::new())),
+        };
+        if let Ok(events) = &result {
+            self.note_highlight_changes(events);
         }
+        result
     }
 
     pub fn apply_edits(&mut self, edits: Vec<TextEdit>) -> Result<Vec<CoreEvent>, FileIoError> {
-        match self
+        let result = match self
             .editor
             .apply_batch(&mut self.buffer, edits, EditOrigin::Batch)
         {
             Ok(events) => Ok(self.finish_ok(events)),
             Err(err) => Err(self.finish_err(err, Vec::new())),
+        };
+        if let Ok(events) = &result {
+            self.note_highlight_changes(events);
         }
+        result
     }
 
     pub fn insert_newline(&mut self, offset: usize) -> Result<Vec<CoreEvent>, FileIoError> {
-        match self.editor.insert_newline(&mut self.buffer, offset) {
+        let result = match self.editor.insert_newline(&mut self.buffer, offset) {
             Ok(events) => Ok(self.finish_ok(events)),
             Err(err) => Err(self.finish_err(err, Vec::new())),
+        };
+        if let Ok(events) = &result {
+            self.note_highlight_changes(events);
+        }
+        result
+    }
+
+    /// Forward the changed ranges of an event stream to the highlight engine.
+    ///
+    /// The invalidation happens beside the event stream: no event is added,
+    /// removed or reordered. The signal itself is the existing
+    /// `TextChanged` event, which already carries the affected ranges and a
+    /// monotonically increasing revision.
+    fn note_highlight_changes(&mut self, events: &[CoreEvent]) {
+        let mut ranges: Vec<Range<usize>> = Vec::new();
+        let mut revision: Option<u64> = None;
+        for event in events {
+            if let CoreEvent::TextChanged {
+                ranges: changed,
+                revision: changed_revision,
+            } = event
+            {
+                ranges.extend(changed.iter().cloned());
+                revision = Some(*changed_revision);
+            }
+        }
+        if let Some(changed_revision) = revision {
+            self.highlighter.invalidate(&ranges, changed_revision);
+        }
+    }
+
+    /// Parse the visible window of a degraded document.
+    ///
+    /// The call is the viewport path of the highlight: it is the only place
+    /// where the highlight of a large document is produced. It runs **only**
+    /// when the effective tier is the viewport tier and the language is
+    /// known: in the normal tier the whole document tree already covers the
+    /// window, and the range path would drop that tree and force a full
+    /// rebuild on the next idle step.
+    ///
+    /// `window` is an explicit line window when the caller queries a slice
+    /// that is different from the editor's viewport, and `None` when the
+    /// editor's own viewport should be used.
+    fn refresh_highlight_viewport(&mut self, window: Option<Range<usize>>) {
+        if self.highlighter.effective_tier() != HighlightDegradeTier::Viewport {
+            return;
+        }
+        if self.highlighter.language().is_none() {
+            return;
+        }
+        let window = window.unwrap_or_else(|| self.editor.viewport());
+        let total_lines = self.buffer.len_lines();
+        if window.is_empty() || total_lines == 0 {
+            return;
+        }
+        let start_line = window.start.min(total_lines);
+        let end_line = window.end.min(total_lines);
+        let start_byte = self.buffer.rope().line_to_byte(start_line);
+        let end_byte = self.buffer.rope().line_to_byte(end_line);
+        if end_byte <= start_byte {
+            return;
+        }
+        if self
+            .highlighter
+            .reparse_range(&self.buffer, start_byte..end_byte)
+            .is_err()
+        {
+            // The failure is stored inside the engine and is observable
+            // through `Document::last_highlight_error()`.
+        }
+    }
+
+    /// The reason of the last escalation of the automatic tier.
+    ///
+    /// The wording tells the two causes apart: the memory budget and the
+    /// parse time. Both of them mention the highlight, so that the frontend
+    /// can tell the degradation of the highlight from the degradation of the
+    /// editor.
+    fn highlight_escalation_reason(&self) -> String {
+        let policy = self.highlighter.policy();
+        match self.highlighter.last_escalation_observation() {
+            Some(observation) if observation.highlight_bytes > policy.budget_bytes => format!(
+                "highlight budget exceeded: {} bytes > {} bytes",
+                observation.highlight_bytes, policy.budget_bytes
+            ),
+            Some(observation) => format!(
+                "highlight parse budget exceeded: {} micros",
+                observation.parse_micros
+            ),
+            None => "highlight degrade tier changed".to_string(),
         }
     }
 
@@ -432,6 +836,44 @@ impl Document {
         let raw_len = fs::metadata(&path)
             .map(|m| m.len() as usize)
             .unwrap_or(self.buffer.len_bytes());
+        // The reloaded content is a new document: the highlight engine is
+        // rebuilt from scratch. A degraded document is never parsed as a
+        // whole — the full parse of a 10MB file costs seconds and would
+        // block the reloading path. The degrade state is derived from the
+        // same raw length as the editor policy, so both tiers agree.
+        //
+        // The reload is a **new session**: both the automatic tier and the
+        // user override are decided again from the new size of the file, so
+        // a document that became small may return to the normal tier. A
+        // clamped override from the previous file must not stick: without
+        // clearing it, a file that shrank below the threshold would stay in
+        // the viewport tier with no highlight and no event.
+        self.highlighter
+            .set_language(LanguageRegistry::resolve(&path));
+        let highlight_policy = HighlightDegradePolicy::new(self.policy.threshold_bytes);
+        self.highlighter.set_policy(highlight_policy);
+        let tier = highlight_policy.tier_for_size(raw_len);
+        let before = self.highlighter.effective_tier();
+        self.highlighter.set_user_tier(None);
+        self.highlighter.reset_auto_tier(tier);
+        if self.highlighter.effective_tier() != before {
+            events.push(highlight_tier_event(
+                self.policy,
+                self.highlighter.effective_tier(),
+                format!(
+                    "highlight degrade tier: {} (file size {} bytes >= threshold {} bytes)",
+                    self.highlighter.effective_tier().as_str(),
+                    raw_len,
+                    self.policy.threshold_bytes
+                ),
+            ));
+        }
+        if self.highlighter.reparse_all(&self.buffer).is_err() {
+            // The failure is stored inside the engine and is observable
+            // through `Document::last_highlight_error()`; reloading a
+            // document never fails because its highlight could not be
+            // produced.
+        }
         self.editor
             .reset_for_reload_with_policy(&self.buffer, self.policy, raw_len)?;
         self.latency.borrow_mut().reset_for_open();
@@ -443,6 +885,10 @@ impl Document {
             line_count: self.buffer.len_lines(),
             is_readonly: self.buffer.is_readonly(),
             dominant_line_ending: self.buffer.line_ending_map().dominant(),
+        });
+        events.push(CoreEvent::ThemeChanged {
+            theme: self.theme_mode,
+            palette: self.palettes.for_mode(self.theme_mode),
         });
         Ok(self.finish_ok(events))
     }
@@ -479,15 +925,49 @@ impl Document {
     }
 
     /// Execute a core command; the single entry point for all edits and selections.
+    ///
+    /// The returned events and their order are exactly the ones of the inner
+    /// implementation; the highlight engine is notified **beside** the event
+    /// stream.
     pub fn execute(&mut self, command: CoreCommand) -> Result<Vec<CoreEvent>, FileIoError> {
+        let result = self.execute_inner(command);
+        if let Ok(events) = &result {
+            self.note_highlight_changes(events);
+        }
+        result
+    }
+
+    /// The implementation of [`Document::execute`].
+    fn execute_inner(&mut self, command: CoreCommand) -> Result<Vec<CoreEvent>, FileIoError> {
         self.current_command.set(Self::command_name(&command));
         match command {
             // —— sub-1 ——
             CoreCommand::OpenFile { path } => {
-                let (mut doc, events) = match Self::open_file(path) {
+                // `*self = doc` rebuilds the Document: carry the theme state
+                // over so an earlier SetTheme is not silently reset to Light.
+                let theme_mode = self.theme_mode;
+                let palettes = self.palettes.clone();
+                let (mut doc, mut events) = match Self::open_file(path) {
                     Ok(pair) => pair,
                     Err(err) => return Err(self.finish_err(err, Vec::new())),
                 };
+                doc.theme_mode = theme_mode;
+                doc.palettes = palettes;
+                // `open_file` emits a Light ThemeChanged; replace it with the
+                // inherited theme right after FileLoaded.
+                events.retain(|event| !matches!(event, CoreEvent::ThemeChanged { .. }));
+                let after_loaded = events
+                    .iter()
+                    .position(|event| matches!(event, CoreEvent::FileLoaded { .. }))
+                    .map(|pos| pos + 1)
+                    .unwrap_or(events.len());
+                events.insert(
+                    after_loaded,
+                    CoreEvent::ThemeChanged {
+                        theme: doc.theme_mode,
+                        palette: doc.palettes.for_mode(doc.theme_mode),
+                    },
+                );
                 if let Some(tx) = self.event_tx.take() {
                     doc.set_event_sender(tx);
                 }
@@ -760,13 +1240,27 @@ impl Document {
                 ) {
                     return Err(self.finish_err(err, Vec::new()));
                 }
+                let mut events = Vec::new();
+                let before = self.highlighter.effective_tier();
+                self.refresh_highlight_viewport(None);
+                let after = self.highlighter.effective_tier();
+                if after != before {
+                    events.push(highlight_tier_event(
+                        self.policy,
+                        after,
+                        self.highlight_escalation_reason(),
+                    ));
+                }
                 match self.viewport_slice(first_visible_line, visible_lines) {
-                    Ok(slice) => Ok(self.finish_ok(vec![CoreEvent::ViewportSliceReady {
-                        first_line: slice.first_line,
-                        last_line: slice.last_line,
-                        folds: slice.folds,
-                        truncated: slice.truncated,
-                    }])),
+                    Ok(slice) => {
+                        events.push(CoreEvent::ViewportSliceReady {
+                            first_line: slice.first_line,
+                            last_line: slice.last_line,
+                            folds: slice.folds,
+                            truncated: slice.truncated,
+                        });
+                        Ok(self.finish_ok(events))
+                    }
                     Err(err) => Err(self.finish_err(err, Vec::new())),
                 }
             }
@@ -790,15 +1284,89 @@ impl Document {
             CoreCommand::QueryViewportSlice {
                 first_visible_line,
                 visible_lines,
-            } => match self.viewport_slice(first_visible_line, visible_lines) {
-                Ok(slice) => Ok(self.finish_ok(vec![CoreEvent::ViewportSliceReady {
-                    first_line: slice.first_line,
-                    last_line: slice.last_line,
-                    folds: slice.folds,
-                    truncated: slice.truncated,
-                }])),
-                Err(err) => Err(self.finish_err(err, Vec::new())),
-            },
+            } => {
+                let mut events = Vec::new();
+                let before = self.highlighter.effective_tier();
+                // The query carries its own line window: the highlight must
+                // answer that window, not the editor's last viewport. The
+                // editor's viewport itself is left untouched.
+                let window = self
+                    .policy
+                    .window(first_visible_line, self.buffer.len_lines());
+                self.refresh_highlight_viewport(Some(window));
+                let after = self.highlighter.effective_tier();
+                if after != before {
+                    events.push(highlight_tier_event(
+                        self.policy,
+                        after,
+                        self.highlight_escalation_reason(),
+                    ));
+                }
+                match self.viewport_slice(first_visible_line, visible_lines) {
+                    Ok(slice) => {
+                        events.push(CoreEvent::ViewportSliceReady {
+                            first_line: slice.first_line,
+                            last_line: slice.last_line,
+                            folds: slice.folds,
+                            truncated: slice.truncated,
+                        });
+                        Ok(self.finish_ok(events))
+                    }
+                    Err(err) => Err(self.finish_err(err, Vec::new())),
+                }
+            }
+            // —— sub-4a: theme slots and pull-based viewport highlight spans ——
+            CoreCommand::QueryHighlightSpans {
+                first_line,
+                line_count,
+            } => {
+                let total_lines = self.buffer.len_lines();
+                let first_line = first_line.min(total_lines);
+                let requested_end_line = first_line.saturating_add(line_count).min(total_lines);
+                let rope = self.buffer.rope();
+                let start_byte = rope.line_to_byte(first_line);
+                let max_end_byte = start_byte.saturating_add(self.policy.viewport_max_bytes);
+                let mut last_line = first_line;
+                let mut truncated = false;
+                while last_line < requested_end_line {
+                    let next_byte = rope.line_to_byte(last_line + 1);
+                    if next_byte > max_end_byte {
+                        truncated = true;
+                        break;
+                    }
+                    last_line += 1;
+                }
+                let spans = self
+                    .highlight_spans_in_lines(first_line, last_line - first_line)
+                    .iter()
+                    .map(|span| HighlightSpanWire {
+                        start_byte: span.start_byte,
+                        end_byte: span.end_byte,
+                        slot: ThemeSlot::from_class(span.class),
+                    })
+                    .collect();
+                Ok(self.finish_ok(vec![CoreEvent::HighlightSpansReady {
+                    first_line,
+                    last_line,
+                    spans,
+                    truncated,
+                }]))
+            }
+            CoreCommand::SetTheme { theme } => {
+                self.theme_mode = theme;
+                Ok(self.finish_ok(vec![CoreEvent::ThemeChanged {
+                    theme,
+                    palette: self.palettes.for_mode(theme),
+                }]))
+            }
+            CoreCommand::SetHighlightEnabled { enabled } => {
+                let events = self.set_highlight_tier(if enabled {
+                    None
+                } else {
+                    Some(HighlightDegradeTier::Disabled)
+                });
+                Ok(self.finish_ok(events))
+            }
         }
     }
 
@@ -841,6 +1409,9 @@ impl Document {
             CoreCommand::ReportRenderSubmitted { .. } => "ReportRenderSubmitted",
             CoreCommand::QueryLatencyStats => "QueryLatencyStats",
             CoreCommand::QueryViewportSlice { .. } => "QueryViewportSlice",
+            CoreCommand::QueryHighlightSpans { .. } => "QueryHighlightSpans",
+            CoreCommand::SetTheme { .. } => "SetTheme",
+            CoreCommand::SetHighlightEnabled { .. } => "SetHighlightEnabled",
         }
     }
 
@@ -1054,7 +1625,7 @@ mod tests {
                 has_bom: true,
                 is_readonly: false,
                 ..
-            }]
+            }, CoreEvent::ThemeChanged { theme: ThemeMode::Light, .. }]
         ));
         assert!(doc.buffer().has_bom());
         assert_eq!(doc.buffer().len_bytes(), "line1\r\nline2\nline3\r\nline4".len());

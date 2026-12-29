@@ -15,10 +15,18 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use eframe::egui;
 use shimotsuki_core::{
-    CoreEvent, CoreCommand, Document, ExternalChangeChoice, InputOrigin, LatencyStats,
+    CoreEvent, CoreCommand, Document, ExternalChangeChoice, HighlightSpanWire, InputOrigin,
+    LatencyStats, ThemeMode, ThemePalette, ThemeSlot, ViewportLine,
 };
 
 use editor_input::FrontendInputBridge;
+
+/// Pull cached highlight spans every 6 frames (~100ms @60fps).
+/// The viewport/degraded tier does not emit push-model deltas,
+/// so the frontend must poll `QueryHighlightSpans` explicitly.
+const HIGHLIGHT_POLL_INTERVAL_FRAMES: u32 = 6;
+/// Must match the `viewport_slice(self.first_line, VISIBLE_LINES)` call.
+const VISIBLE_LINES: usize = 40;
 
 fn now_ns() -> u128 {
     SystemTime::now()
@@ -33,6 +41,93 @@ fn is_fullwidth_punctuation(text: &str) -> bool {
         && matches!(text, "，" | "。" | "！" | "？" | "（" | "）")
 }
 
+/// Snap a relative byte offset into a valid UTF-8 char boundary of `text`.
+/// Prefers the nearest boundary at or below `rel`, then the one above.
+fn snap_to_char_boundary(text: &str, rel: usize) -> usize {
+    let len = text.len();
+    let mut rel = rel.min(len);
+    while rel > 0 && !text.is_char_boundary(rel) {
+        rel -= 1;
+    }
+    while rel < len && !text.is_char_boundary(rel) {
+        rel += 1;
+    }
+    rel
+}
+
+/// Intersect a highlight span with the line's absolute UTF-8 byte range.
+/// Returns `None` for empty intersections; cross-line spans are clipped
+/// per line by the caller.
+fn clamp_span_to_line(
+    span: &HighlightSpanWire,
+    line: &ViewportLine,
+) -> Option<(usize, usize)> {
+    let start = span.start_byte.max(line.start_byte);
+    let end = span.end_byte.min(line.end_byte);
+    if start < end {
+        Some((start, end))
+    } else {
+        None
+    }
+}
+
+/// Among spans covering `seg`, pick the innermost (shortest) span.
+/// Ties go to the larger `start_byte`, then to the earlier array element.
+fn pick_innermost_span(
+    seg: (usize, usize),
+    spans: &[HighlightSpanWire],
+) -> Option<&HighlightSpanWire> {
+    spans
+        .iter()
+        .filter(|s| s.start_byte <= seg.0 && s.end_byte >= seg.1)
+        .min_by_key(|s| {
+            (
+                s.end_byte.saturating_sub(s.start_byte),
+                std::cmp::Reverse(s.start_byte),
+            )
+        })
+}
+
+/// Split one viewport line into `(piece, slot)` segments using cut points
+/// derived from all clamped spans. Every cut is verified with
+/// `is_char_boundary()` so slicing never panics, and the concatenated
+/// pieces always equal `line.text`.
+fn line_segments(
+    line: &ViewportLine,
+    spans: &[HighlightSpanWire],
+) -> Vec<(String, Option<ThemeSlot>)> {
+    let text_len = line.text.len();
+    let mut cuts = vec![line.start_byte, line.end_byte];
+    for span in spans {
+        if let Some((start, end)) = clamp_span_to_line(span, line) {
+            cuts.push(start);
+            cuts.push(end);
+        }
+    }
+    cuts = cuts
+        .into_iter()
+        .map(|abs| {
+            let rel = abs.saturating_sub(line.start_byte).min(text_len);
+            snap_to_char_boundary(&line.text, rel)
+        })
+        .collect();
+    cuts.sort_unstable();
+    cuts.dedup();
+
+    let mut out = Vec::new();
+    for pair in cuts.windows(2) {
+        let (a, b) = (pair[0], pair[1]);
+        if a >= b || !line.text.is_char_boundary(a) || !line.text.is_char_boundary(b) {
+            continue;
+        }
+        let piece = line.text[a..b].to_string();
+        let seg = (line.start_byte + a, line.start_byte + b);
+        let slot = pick_innermost_span(seg, spans).map(|s| s.slot);
+        out.push((piece, slot));
+    }
+    out
+}
+
 struct EditorApp {
     bridge: FrontendInputBridge,
     composition: Option<String>,
@@ -41,10 +136,19 @@ struct EditorApp {
     degraded_banner: Option<String>,
     notice: Option<(String, Option<u64>)>, // hint + optional detection_id
     first_line: usize,
+    theme_mode: ThemeMode,
+    palette: ThemePalette,
+    spans: Vec<HighlightSpanWire>,
+    frame_count: u32,
+    /// Local mirror for the button label and plain-text fallback only;
+    /// core's highlight tier remains authoritative.
+    highlight_enabled: bool,
 }
 
 impl EditorApp {
     fn new(doc: Document) -> Self {
+        let theme_mode = doc.theme_mode();
+        let palette = doc.active_palette();
         Self {
             bridge: FrontendInputBridge::new(doc),
             composition: None,
@@ -53,6 +157,11 @@ impl EditorApp {
             degraded_banner: None,
             notice: None,
             first_line: 0,
+            theme_mode,
+            palette,
+            spans: Vec::new(),
+            frame_count: 0,
+            highlight_enabled: true,
         }
     }
 
@@ -61,7 +170,25 @@ impl EditorApp {
             match event {
                 CoreEvent::LatencyStatsReport { stats, .. } => self.stats = Some(*stats),
                 CoreEvent::LargeFileModeChanged { reason, .. } => {
-                    self.degraded_banner = Some(reason.clone());
+                    // The reason distinguishes a large-file degradation from a
+                    // highlight-tier override; never promise "full highlight".
+                    self.degraded_banner = Some(if reason.contains("highlight user") {
+                        format!(
+                            "{reason}；高亮已关闭 / 已回到自动档（大文件仍为视口范围高亮）"
+                        )
+                    } else {
+                        reason.clone()
+                    });
+                }
+                CoreEvent::ThemeChanged { theme, palette } => {
+                    // Only swap the palette; cached spans are redrawn on the
+                    // next frame without re-parsing, re-pulling or commands.
+                    self.theme_mode = *theme;
+                    self.palette = palette.clone();
+                }
+                CoreEvent::HighlightSpansReady { spans, .. } => {
+                    // Cache spans only; emitting commands here would loop.
+                    self.spans = spans.clone();
                 }
                 CoreEvent::ReadOnlyWriteRejected { path, reason } => {
                     self.notice =
@@ -237,13 +364,44 @@ impl EditorApp {
                     }
                 });
             }
+            ui.horizontal(|ui| {
+                let theme_label = match self.theme_mode {
+                    ThemeMode::Light => "暗色主题",
+                    ThemeMode::Dark => "亮色主题",
+                };
+                if ui.button(theme_label).clicked() {
+                    let theme = match self.theme_mode {
+                        ThemeMode::Light => ThemeMode::Dark,
+                        ThemeMode::Dark => ThemeMode::Light,
+                    };
+                    if let Ok(evs) = self.bridge.execute(CoreCommand::SetTheme { theme }) {
+                        self.apply_events(&evs);
+                    }
+                }
+                let highlight_label = if self.highlight_enabled {
+                    "关闭高亮"
+                } else {
+                    "开启高亮"
+                };
+                if ui.button(highlight_label).clicked() {
+                    let enabled = !self.highlight_enabled;
+                    if let Ok(evs) = self
+                        .bridge
+                        .execute(CoreCommand::SetHighlightEnabled { enabled })
+                    {
+                        self.apply_events(&evs);
+                        // Only the button mirror flips; core owns the tier.
+                        self.highlight_enabled = enabled;
+                    }
+                }
+            });
         });
 
         egui::CentralPanel::default().show(ctx, |ui| {
             let slice = self
                 .bridge
                 .document()
-                .viewport_slice(self.first_line, 40)
+                .viewport_slice(self.first_line, VISIBLE_LINES)
                 .expect("viewport slice");
             self.bridge.cache_viewport(slice.clone());
             ui.spacing_mut().item_spacing.y = 0.0;
@@ -265,10 +423,29 @@ impl EditorApp {
                         }
                     }
                 });
-                // Text layer: monospace, one row per viewport line.
+                // Text layer: monospace, one row per viewport line, colored by
+                // cached highlight spans (plain-text fallback when disabled).
                 egui::ScrollArea::vertical().show(ui, |ui| {
                     for line in &slice.lines {
-                        ui.monospace(&line.text);
+                        if self.highlight_enabled {
+                            ui.horizontal(|ui| {
+                                // Zero spacing keeps monospace columns aligned.
+                                ui.spacing_mut().item_spacing.x = 0.0;
+                                for (piece, slot) in line_segments(line, &self.spans) {
+                                    let mut rt = egui::RichText::new(piece).monospace();
+                                    if let Some(slot) = slot {
+                                        if let Some(color) = self.palette.slots.get(&slot) {
+                                            rt = rt.color(egui::Color32::from_rgb(
+                                                color.r, color.g, color.b,
+                                            ));
+                                        }
+                                    }
+                                    ui.label(rt);
+                                }
+                            });
+                        } else {
+                            ui.monospace(&line.text);
+                        }
                     }
                 });
             });
@@ -319,6 +496,15 @@ impl eframe::App for EditorApp {
             self.apply_events(&evs);
         }
         let _ = self.bridge.document().run_idle_step();
+        self.frame_count = (self.frame_count + 1) % HIGHLIGHT_POLL_INTERVAL_FRAMES;
+        if self.frame_count == 0 {
+            if let Ok(evs) = self.bridge.execute(CoreCommand::QueryHighlightSpans {
+                first_line: self.first_line,
+                line_count: VISIBLE_LINES,
+            }) {
+                self.apply_events(&evs);
+            }
+        }
         ctx.request_repaint();
     }
 }
@@ -331,7 +517,7 @@ fn main() -> Result<(), eframe::Error> {
             .expect("write fallback fixture");
         fallback.to_string_lossy().into_owned()
     });
-    let (doc, _events) = Document::open_file(&path).expect("open document");
+    let (doc, events) = Document::open_file(&path).expect("open document");
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title("Shimotsuki plan-B spike (egui)")
@@ -341,6 +527,10 @@ fn main() -> Result<(), eframe::Error> {
     eframe::run_native(
         "shimotsuki-frontend",
         options,
-        Box::new(|_cc| Ok(Box::new(EditorApp::new(doc)))),
+        Box::new(move |_cc| {
+            let mut app = EditorApp::new(doc);
+            app.apply_events(&events);
+            Ok(Box::new(app))
+        }),
     )
 }

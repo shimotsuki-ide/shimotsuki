@@ -42,3 +42,24 @@
 | `@types/node` | ^26.6.12 | MIT | vitest 测试中 node:fs/path 类型 |
 
 传递依赖及其许可证以 `cargo metadata` / `package-lock.json` 与 crates.io/npm 公布信息为准。
+
+## 语法高亮依赖（ED-02 sub-1，§7.3）
+
+一切复用均经包管理器（cargo）引入；不 fork 任何第三方仓库、不复制第三方源码（§6.4 / §7.2）。以下许可证逐项以包内 `Cargo.toml` 的 `license` 字段实核为准。依赖树中**只有一份** `tree-sitter` 运行时（0.27.3）：7 个 grammar crate 仅依赖 `tree-sitter-language`，`tree-sitter-md` 的 `parser` feature 未启用（未引入第二份运行时）。
+
+| Crate | 版本约束 | 许可证 | 用途 |
+|-------|---------|--------|------|
+| `tree-sitter` | 0.27 | MIT | tree-sitter 解析运行时（唯一一份，ABI 兼容区间 13..=15） |
+| `tree-sitter-c-sharp` | 0.25 | MIT | C# 语法 grammar |
+| `tree-sitter-lua` | 0.5 | MIT | Lua 语法 grammar |
+| `tree-sitter-cpp` | 0.23 | MIT | C++ 语法 grammar |
+| `tree-sitter-json` | 0.24 | MIT | JSON 语法 grammar |
+| `tree-sitter-xml` | 0.7 | MIT | XML / DTD 语法 grammar |
+| `tree-sitter-md` | 0.5 | MIT | Markdown block / inline 语法 grammar |
+| `tree-sitter-highlight` | 0.27 | MIT | 高亮语义参照实现（仅作编译门禁与等价性比对，生产路径自研） |
+| `tree-sitter-language` | 0.1（传递） | MIT | grammar 与运行时之间的 `LanguageFn` 桥接 |
+| `streaming-iterator` | 0.1（传递） | MIT OR Apache-2.0 | tree-sitter 0.27 查询结果迭代接口 |
+| `cc` | 1（传递，build-dep） | MIT OR Apache-2.0 | 编译 grammar 的 C 源（MSVC 工具链定位） |
+| `find-msvc-tools` | 0.1（传递，build-dep） | MIT OR Apache-2.0 | MSVC 工具链定位 |
+
+传递依赖及其许可证以 `cargo metadata` / `Cargo.lock` 与 crates.io 公布信息为准。
