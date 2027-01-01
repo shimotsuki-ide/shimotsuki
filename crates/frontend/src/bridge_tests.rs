@@ -13,6 +13,9 @@ use shimotsuki_core::{
 use crate::editor_input::FrontendInputBridge;
 use crate::{clamp_span_to_line, line_segments, pick_innermost_span};
 
+use eframe::egui;
+use crate::{parse_hex_color, parse_ui_theme, visuals_for, CHROME_KEYS, UI_THEME_JSON};
+
 fn temp_doc(tag: &str) -> Document {
     let path = std::env::temp_dir().join(format!(
         "shimotsuki-frontend-{tag}-{}-{}.cs",
@@ -222,10 +225,12 @@ fn pull_highlight_spans_and_theme_events_drive_app_state() {
     ));
     fs::write(&path, "class Demo {\r\n}\r\n").expect("write fixture");
     let (_doc, open_events) = Document::open_file(&path).expect("open");
+    let expected_theme = shimotsuki_core::load_theme_mode();
+    assert_eq!(_doc.theme_mode(), expected_theme);
     assert!(open_events.iter().any(|e| matches!(
         e,
-        CoreEvent::ThemeChanged { theme: ThemeMode::Light, palette }
-            if palette.slots.len() == 27
+        CoreEvent::ThemeChanged { theme, palette }
+            if *theme == expected_theme && palette.slots.len() == 27
     )));
 
     // QueryHighlightSpans is bounded by the document size and carries spans.
@@ -249,7 +254,9 @@ fn pull_highlight_spans_and_theme_events_drive_app_state() {
     }
 
     // SetTheme swaps the palette (27 slots, distinct colors per mode).
-    let light = bridge.document().active_palette();
+    // The golden corpus test above may have persisted Dark; compare against
+    // the true Light palette rather than the current active palette.
+    let light = ThemePalette::builtin(ThemeMode::Light);
     let dark_events = bridge
         .execute(CoreCommand::SetTheme {
             theme: ThemeMode::Dark,
@@ -371,4 +378,255 @@ fn line_segments_handles_utf8_char_boundary_nested_and_cross_line_spans() {
     };
     let seg2 = line_segments(&line2, &spans);
     assert_eq!(seg2, vec![("OK".to_string(), Some(ThemeSlot::Number))]);
+}
+
+#[test]
+fn ui_theme_resource_parses_12_chrome_keys_and_18_strings() {
+    let res = parse_ui_theme(UI_THEME_JSON).expect("embedded ui_theme resource");
+    assert_eq!(
+        res.chrome.light.get("background"),
+        Some(egui::Color32::from_rgb(0xFA, 0xF8, 0xF4))
+    );
+    for key in CHROME_KEYS {
+        let light = res.chrome.light.get(key).unwrap_or_else(|| panic!("{key}"));
+        let dark = res.chrome.dark.get(key).unwrap_or_else(|| panic!("{key}"));
+        assert_ne!(light, dark, "chrome.{key} must differ between modes");
+    }
+    assert_eq!(res.strings.len(), 18);
+    for (key, value) in &res.strings {
+        assert!(!value.is_empty(), "strings.zh_cn.{key}");
+    }
+
+    for (key, params) in [
+        (
+            "readonly_write_rejected",
+            vec![("path", "/tmp/a.cs"), ("reason", "locked")],
+        ),
+        ("external_change_detected", vec![("id", "42")]),
+        ("core_estimate_label", vec![("core", "1.5")]),
+        ("rope_estimate_label", vec![("rope", "0.5")]),
+        ("degrade_banner_hint_format", vec![("hint", "viewport")]),
+    ] {
+        let out = res.tr(key, &params);
+        assert!(!out.contains('{') && !out.contains('}'), "residual param in {key}");
+        for (_, value) in &params {
+            assert!(out.contains(value), "{key} missing {value}");
+        }
+    }
+
+    assert_eq!(
+        parse_hex_color("#FAF8F4"),
+        Some(egui::Color32::from_rgb(250, 248, 244))
+    );
+    for bad in ["#fff", "#12345G", "FAF8F4", "#1234567", "##12345"] {
+        assert_eq!(parse_hex_color(bad), None, "{bad}");
+    }
+    for mutate in [
+        |v: &mut serde_json::Value| v["chrome"]["light"]["background"] = "#12345G".into(),
+        |v: &mut serde_json::Value| {
+            v["chrome"]["light"].as_object_mut().unwrap().remove("border");
+        },
+        |v: &mut serde_json::Value| v["chrome"]["light"]["extra"] = "#000000".into(),
+        |v: &mut serde_json::Value| {
+            v["strings"]["zh_cn"]
+                .as_object_mut()
+                .unwrap()
+                .remove("reload_button");
+        },
+        |v: &mut serde_json::Value| v["strings"]["zh_cn"]["extra"] = "x".into(),
+    ] {
+        let mut bad: serde_json::Value = serde_json::from_str(UI_THEME_JSON).unwrap();
+        mutate(&mut bad);
+        assert!(parse_ui_theme(&bad.to_string()).is_err());
+    }
+    let dup = UI_THEME_JSON.replacen(
+        "\"background\": \"#FAF8F4\"",
+        "\"background\": \"#FAF8F4\",\n      \"background\": \"#FAF8F4\"",
+        1,
+    );
+    assert_ne!(dup, UI_THEME_JSON);
+    assert!(parse_ui_theme(&dup).is_err());
+}
+
+#[test]
+fn visuals_for_both_modes_match_chrome_resource_and_are_distinct() {
+    let res = parse_ui_theme(UI_THEME_JSON).expect("embedded ui_theme resource");
+    for mode in [ThemeMode::Light, ThemeMode::Dark] {
+        let v = visuals_for(mode, &res);
+        let c = res.chrome_for(mode);
+        assert_eq!(v.dark_mode, matches!(mode, ThemeMode::Dark));
+        assert!(v.override_text_color.is_none());
+        assert!(v.button_frame);
+        assert_eq!(v.window_fill, c.background);
+        assert_eq!(v.panel_fill, c.background);
+        assert_eq!(v.widgets.noninteractive.bg_fill, c.background);
+        assert_eq!(v.widgets.noninteractive.weak_bg_fill, c.background);
+        assert_eq!(v.widgets.noninteractive.bg_stroke.color, c.border);
+        assert_eq!(v.widgets.noninteractive.fg_stroke.color, c.foreground);
+        assert_eq!(v.faint_bg_color, c.gutter_background);
+        assert_eq!(v.extreme_bg_color, c.gutter_background);
+        assert_eq!(v.code_bg_color, c.gutter_background);
+        assert_eq!(v.window_stroke.color, c.border);
+        assert_eq!(v.selection.bg_fill, c.selection);
+        assert_eq!(v.selection.stroke.color, c.selection);
+        assert_eq!(v.warn_fg_color, c.banner_foreground);
+        assert_eq!(v.error_fg_color, c.notice_foreground);
+        assert_eq!(v.text_cursor.stroke.color, c.preedit_border);
+        assert_eq!(v.widgets.inactive.bg_stroke.color, c.border);
+        assert_eq!(v.widgets.active.bg_stroke.color, c.preedit_border);
+        for w in [
+            v.widgets.inactive,
+            v.widgets.hovered,
+            v.widgets.active,
+            v.widgets.open,
+        ] {
+            assert_eq!(w.bg_fill, c.button_background);
+            assert_eq!(w.weak_bg_fill, c.button_background);
+            assert_eq!(w.fg_stroke.color, c.button_foreground);
+        }
+        assert_ne!(c.foreground, c.button_foreground);
+    }
+    let light = visuals_for(ThemeMode::Light, &res);
+    let dark = visuals_for(ThemeMode::Dark, &res);
+    assert_ne!(light.window_fill, dark.window_fill);
+    assert_ne!(
+        light.widgets.noninteractive.fg_stroke.color,
+        dark.widgets.noninteractive.fg_stroke.color
+    );
+}
+
+#[test]
+fn theme_changed_branch_only_swaps_palette_and_chrome() {
+    let src = include_str!("main.rs").replace("\r\n", "\n");
+    let head = "CoreEvent::ThemeChanged { theme, palette } => {";
+    let start = src.find(head).expect("ThemeChanged arm");
+    let rest = &src[start + head.len()..];
+    let end = rest.find("CoreEvent::").expect("next arm");
+    let branch = &rest[..end];
+    for token in [
+        "self.theme_mode = *theme",
+        "self.palette = palette.clone()",
+        "apply_chrome(ctx, *theme, &self.resources)",
+        "self.applied_chrome = Some(*theme)",
+    ] {
+        assert!(branch.contains(token), "missing {token}");
+    }
+    for forbidden in ["QueryHighlightSpans", "bridge.execute", "reparse", "refresh"] {
+        assert!(!branch.contains(forbidden), "forbidden {forbidden}");
+    }
+    let spans_head = "CoreEvent::HighlightSpansReady { spans, .. } => {";
+    let spans_start = src.find(spans_head).expect("HighlightSpansReady arm");
+    let spans_rest = &src[spans_start + spans_head.len()..];
+    let spans_end = spans_rest.find("CoreEvent::").expect("next arm");
+    let spans_branch = &spans_rest[..spans_end];
+    assert!(spans_branch.contains("self.spans = spans.clone()"));
+    assert_eq!(spans_branch.matches("self.").count(), 1);
+}
+
+#[test]
+fn startup_theme_comes_from_core_and_no_local_persistence() {
+    let src = include_str!("main.rs").replace("\r\n", "\n");
+    for token in [
+        "doc.theme_mode()",
+        "doc.active_palette()",
+        "app.apply_events(&cc.egui_ctx, &events)",
+        "CoreCommand::SetTheme { theme }",
+    ] {
+        assert!(src.contains(token), "missing {token}");
+    }
+    assert_eq!(src.matches("CoreCommand::SetTheme { theme }").count(), 1);
+    // SC-2 mandates this exact compile-time include_str! path (whose filename
+    // ends with theme.json); exclude only that read-only line when checking
+    // that the frontend has no local theme preference persistence.
+    let without_resource = src.replace(
+        "include_str!(\"../../../resources/ui_theme.json\")",
+        "",
+    );
+    assert_ne!(without_resource, src);
+    for forbidden in [
+        "SHIMOTSUKI_CONFIG_DIR",
+        "theme.json",
+        "load_theme_mode",
+        "save_theme_mode",
+    ] {
+        assert!(!without_resource.contains(forbidden), "forbidden {forbidden}");
+    }
+}
+
+fn contains_hex_color_literal(text: &str) -> bool {
+    let bytes = text.as_bytes();
+    for i in 0..bytes.len().saturating_sub(6) {
+        if bytes[i] == b'#'
+            && bytes[i + 1..i + 7]
+                .iter()
+                .all(u8::is_ascii_hexdigit)
+        {
+            return true;
+        }
+    }
+    false
+}
+
+#[test]
+fn main_rs_has_no_hardcoded_chrome_color_or_ui_cjk() {
+    let src = include_str!("main.rs").replace("\r\n", "\n");
+    let ui_lines: String = src
+        .lines()
+        .filter(|line| {
+            !line.trim_start().starts_with("//")
+                && !line.contains("class Spike")
+                && !line.contains("LatencyStats p50=")
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    for ch in ui_lines.chars() {
+        assert!(
+            !('\u{4e00}'..='\u{9fff}').contains(&ch),
+            "CJK in UI code: {ch}"
+        );
+    }
+    for forbidden in [
+        "Color32::YELLOW",
+        "Color32::LIGHT_RED",
+        "Color32::from_rgb(40, 40, 60)",
+    ] {
+        assert!(!ui_lines.contains(forbidden), "forbidden {forbidden}");
+    }
+    assert!(!contains_hex_color_literal(&ui_lines));
+    assert!(ui_lines.contains("self.resources.tr("));
+    for key in [
+        "degrade_reason_suffix",
+        "degrade_banner_prefix",
+        "readonly_write_rejected",
+        "external_change_detected",
+        "reload_button",
+        "keep_editing_button",
+        "theme_switch_to_dark",
+        "theme_switch_to_light",
+        "highlight_disable_button",
+        "highlight_enable_button",
+        "output_panel_title",
+        "core_estimate_label",
+        "rope_estimate_label",
+    ] {
+        assert!(
+            ui_lines.contains(&format!("\"{key}\"")),
+            "missing resource key {key}"
+        );
+    }
+}
+
+#[test]
+fn cjk_font_and_vertical_line_layout_regression() {
+    let src = include_str!("main.rs").replace("\r\n", "\n");
+    // ScrollArea content_ui inherits the parent horizontal layout unless an
+    // explicit top_down layout is set; otherwise all source lines collapse
+    // into one horizontal row.
+    assert!(src.contains("ui.horizontal_top(|ui| {"));
+    assert!(src.contains("ui.with_layout(egui::Layout::top_down(egui::Align::LEFT)"));
+    assert!(src.contains("install_cjk_font(&cc.egui_ctx)"));
+    assert!(src.contains("egui::FontFamily::Proportional"));
+    assert!(src.contains("egui::FontFamily::Monospace"));
+    assert!(src.contains("format!(\"{:.1}\", mem.total_core_estimate_bytes as f64 / 1048576.0)"));
+    assert!(src.contains("format!(\"{:.1}\", mem.rope_bytes as f64 / 1048576.0)"));
 }

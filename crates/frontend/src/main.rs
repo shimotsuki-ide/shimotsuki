@@ -21,12 +21,242 @@ use shimotsuki_core::{
 
 use editor_input::FrontendInputBridge;
 
+/// Compile-time embedded read-only theme resource (sub-1 final, shared with Plan A).
+const UI_THEME_JSON: &str = include_str!("../../../resources/ui_theme.json");
+
 /// Pull cached highlight spans every 6 frames (~100ms @60fps).
 /// The viewport/degraded tier does not emit push-model deltas,
 /// so the frontend must poll `QueryHighlightSpans` explicitly.
 const HIGHLIGHT_POLL_INTERVAL_FRAMES: u32 = 6;
 /// Must match the `viewport_slice(self.first_line, VISIBLE_LINES)` call.
 const VISIBLE_LINES: usize = 40;
+
+const CHROME_KEYS: [&str; 12] = [
+    "background",
+    "foreground",
+    "gutter_background",
+    "gutter_foreground",
+    "border",
+    "selection",
+    "button_background",
+    "button_foreground",
+    "banner_foreground",
+    "notice_foreground",
+    "preedit_background",
+    "preedit_border",
+];
+
+#[derive(Debug, Clone, Copy)]
+struct ChromeColors {
+    background: egui::Color32,
+    foreground: egui::Color32,
+    gutter_background: egui::Color32,
+    gutter_foreground: egui::Color32,
+    border: egui::Color32,
+    selection: egui::Color32,
+    button_background: egui::Color32,
+    button_foreground: egui::Color32,
+    banner_foreground: egui::Color32,
+    notice_foreground: egui::Color32,
+    preedit_background: egui::Color32,
+    preedit_border: egui::Color32,
+}
+
+impl ChromeColors {
+    fn get(&self, key: &str) -> Option<egui::Color32> {
+        Some(match key {
+            "background" => self.background,
+            "foreground" => self.foreground,
+            "gutter_background" => self.gutter_background,
+            "gutter_foreground" => self.gutter_foreground,
+            "border" => self.border,
+            "selection" => self.selection,
+            "button_background" => self.button_background,
+            "button_foreground" => self.button_foreground,
+            "banner_foreground" => self.banner_foreground,
+            "notice_foreground" => self.notice_foreground,
+            "preedit_background" => self.preedit_background,
+            "preedit_border" => self.preedit_border,
+            _ => return None,
+        })
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+struct ChromePair {
+    light: ChromeColors,
+    dark: ChromeColors,
+}
+
+struct UiThemeResources {
+    chrome: ChromePair,
+    strings: std::collections::HashMap<String, String>,
+}
+
+/// Strict 7-byte RGB hex color (a leading `#` plus six ASCII hex digits).
+fn parse_hex_color(s: &str) -> Option<egui::Color32> {
+    let bytes = s.as_bytes();
+    if bytes.len() != 7 || bytes[0] != b'#' || !bytes[1..].iter().all(u8::is_ascii_hexdigit) {
+        return None;
+    }
+    let r = u8::from_str_radix(&s[1..3], 16).ok()?;
+    let g = u8::from_str_radix(&s[3..5], 16).ok()?;
+    let b = u8::from_str_radix(&s[5..7], 16).ok()?;
+    Some(egui::Color32::from_rgb(r, g, b))
+}
+
+/// `serde_json::Value` silently overwrites repeated object keys; reject them
+/// before parsing so the strict resource check catches key duplication.
+fn reject_duplicate_json_keys(input: &str) -> Result<(), String> {
+    let bytes = input.as_bytes();
+    let mut i = 0usize;
+    // (is_object, keys seen so far) for each open container.
+    let mut stack: Vec<(bool, std::collections::HashSet<String>)> = Vec::new();
+    let mut expect_key = false;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'"' => {
+                let start = i;
+                i += 1;
+                while i < bytes.len() {
+                    if bytes[i] == b'\\' {
+                        i = (i + 2).min(bytes.len());
+                    } else if bytes[i] == b'"' {
+                        i += 1;
+                        break;
+                    } else {
+                        i += 1;
+                    }
+                }
+                if expect_key {
+                    let token = input.get(start..i).ok_or("invalid JSON string literal")?;
+                    let key: String = serde_json::from_str(token)
+                        .map_err(|e| format!("invalid JSON object key: {e}"))?;
+                    let (_, seen) = stack.last_mut().expect("object scope");
+                    if !seen.insert(key.clone()) {
+                        return Err(format!("duplicate JSON object key: {key}"));
+                    }
+                    expect_key = false;
+                }
+            }
+            b'{' => {
+                stack.push((true, std::collections::HashSet::new()));
+                expect_key = true;
+                i += 1;
+            }
+            b'[' => {
+                stack.push((false, std::collections::HashSet::new()));
+                expect_key = false;
+                i += 1;
+            }
+            b'}' | b']' => {
+                stack.pop();
+                expect_key = false;
+                i += 1;
+            }
+            b',' => {
+                expect_key = matches!(stack.last(), Some((true, _)));
+                i += 1;
+            }
+            _ => i += 1,
+        }
+    }
+    Ok(())
+}
+
+fn parse_chrome(
+    obj: &serde_json::Map<String, serde_json::Value>,
+) -> Result<ChromeColors, String> {
+    if obj.len() != CHROME_KEYS.len() {
+        return Err(format!(
+            "chrome palette must have exactly {} keys, got {}",
+            CHROME_KEYS.len(),
+            obj.len()
+        ));
+    }
+    let mut map = std::collections::HashMap::with_capacity(CHROME_KEYS.len());
+    for key in CHROME_KEYS {
+        let raw = obj
+            .get(key)
+            .ok_or_else(|| format!("missing chrome key: {key}"))?;
+        let s = raw
+            .as_str()
+            .ok_or_else(|| format!("chrome.{key} must be a string"))?;
+        let color = parse_hex_color(s)
+            .ok_or_else(|| format!("chrome.{key} is not a 6-digit RGB hex string: {s}"))?;
+        map.insert(key, color);
+    }
+    Ok(ChromeColors {
+        background: map["background"],
+        foreground: map["foreground"],
+        gutter_background: map["gutter_background"],
+        gutter_foreground: map["gutter_foreground"],
+        border: map["border"],
+        selection: map["selection"],
+        button_background: map["button_background"],
+        button_foreground: map["button_foreground"],
+        banner_foreground: map["banner_foreground"],
+        notice_foreground: map["notice_foreground"],
+        preedit_background: map["preedit_background"],
+        preedit_border: map["preedit_border"],
+    })
+}
+
+fn parse_ui_theme(input: &str) -> Result<UiThemeResources, String> {
+    reject_duplicate_json_keys(input)?;
+    let root: serde_json::Value =
+        serde_json::from_str(input).map_err(|e| format!("invalid ui_theme resource: {e}"))?;
+    let obj = root.as_object().ok_or("root must be an object")?;
+    if obj.len() != 2 || !obj.contains_key("chrome") || !obj.contains_key("strings") {
+        return Err("root must contain exactly chrome and strings".to_string());
+    }
+    let chrome = obj["chrome"].as_object().ok_or("chrome must be an object")?;
+    if chrome.len() != 2 || !chrome.contains_key("light") || !chrome.contains_key("dark") {
+        return Err("chrome must contain exactly light and dark".to_string());
+    }
+    let light = parse_chrome(
+        chrome["light"]
+            .as_object()
+            .ok_or("chrome.light must be an object")?,
+    )?;
+    let dark = parse_chrome(
+        chrome["dark"]
+            .as_object()
+            .ok_or("chrome.dark must be an object")?,
+    )?;
+    for key in CHROME_KEYS {
+        if light.get(key) == dark.get(key) {
+            return Err(format!("chrome.{key} must differ between light and dark"));
+        }
+    }
+    let strings = obj["strings"].as_object().ok_or("strings must be an object")?;
+    if strings.len() != 1 || !strings.contains_key("zh_cn") {
+        return Err("strings must contain exactly zh_cn".to_string());
+    }
+    let zh_cn = strings["zh_cn"]
+        .as_object()
+        .ok_or("strings.zh_cn must be an object")?;
+    if zh_cn.len() != 18 {
+        return Err(format!(
+            "strings.zh_cn must have exactly 18 keys, got {}",
+            zh_cn.len()
+        ));
+    }
+    let mut table = std::collections::HashMap::with_capacity(zh_cn.len());
+    for (key, value) in zh_cn {
+        let text = value
+            .as_str()
+            .ok_or_else(|| format!("strings.zh_cn.{key} must be a string"))?;
+        if text.is_empty() {
+            return Err(format!("strings.zh_cn.{key} must not be empty"));
+        }
+        table.insert(key.clone(), text.to_string());
+    }
+    Ok(UiThemeResources {
+        chrome: ChromePair { light, dark },
+        strings: table,
+    })
+}
 
 fn now_ns() -> u128 {
     SystemTime::now()
@@ -128,6 +358,81 @@ fn line_segments(
     out
 }
 
+impl UiThemeResources {
+    fn embedded() -> Self {
+        parse_ui_theme(UI_THEME_JSON).expect("embedded ui_theme resource must stay valid")
+    }
+
+    fn chrome_for(&self, mode: ThemeMode) -> ChromeColors {
+        match mode {
+            ThemeMode::Light => self.chrome.light,
+            ThemeMode::Dark => self.chrome.dark,
+        }
+    }
+
+    fn tr(&self, key: &str, params: &[(&str, &str)]) -> String {
+        let mut out = self
+            .strings
+            .get(key)
+            .unwrap_or_else(|| panic!("missing ui_theme string key: {key}"))
+            .clone();
+        for (name, value) in params {
+            out = out.replace(&format!("{{{name}}}"), value);
+        }
+        out
+    }
+}
+
+fn visuals_for(mode: ThemeMode, res: &UiThemeResources) -> egui::Visuals {
+    let c = res.chrome_for(mode);
+    let mut visuals = if matches!(mode, ThemeMode::Dark) {
+        egui::Visuals::dark()
+    } else {
+        egui::Visuals::light()
+    };
+    visuals.dark_mode = matches!(mode, ThemeMode::Dark);
+    // Never set override_text_color: it would clobber button_foreground.
+    visuals.override_text_color = None;
+    visuals.window_fill = c.background;
+    visuals.panel_fill = c.background;
+    visuals.faint_bg_color = c.gutter_background;
+    visuals.extreme_bg_color = c.gutter_background;
+    visuals.code_bg_color = c.gutter_background;
+    visuals.window_stroke = egui::Stroke::new(1.0_f32, c.border);
+    visuals.selection = egui::style::Selection {
+        bg_fill: c.selection,
+        stroke: egui::Stroke::new(1.0_f32, c.selection),
+    };
+    visuals.warn_fg_color = c.banner_foreground;
+    visuals.error_fg_color = c.notice_foreground;
+    visuals.text_cursor = egui::style::TextCursorStyle {
+        stroke: egui::Stroke::new(2.0_f32, c.preedit_border),
+        ..visuals.text_cursor
+    };
+    visuals.button_frame = true;
+    visuals.widgets.noninteractive.bg_fill = c.background;
+    visuals.widgets.noninteractive.weak_bg_fill = c.background;
+    visuals.widgets.noninteractive.bg_stroke = egui::Stroke::new(1.0_f32, c.border);
+    visuals.widgets.noninteractive.fg_stroke = egui::Stroke::new(1.0_f32, c.foreground);
+    for w in [
+        &mut visuals.widgets.inactive,
+        &mut visuals.widgets.hovered,
+        &mut visuals.widgets.active,
+        &mut visuals.widgets.open,
+    ] {
+        w.bg_fill = c.button_background;
+        w.weak_bg_fill = c.button_background;
+        w.fg_stroke = egui::Stroke::new(1.0_f32, c.button_foreground);
+    }
+    visuals.widgets.inactive.bg_stroke = egui::Stroke::new(1.0_f32, c.border);
+    visuals.widgets.active.bg_stroke = egui::Stroke::new(1.0_f32, c.preedit_border);
+    visuals
+}
+
+fn apply_chrome(ctx: &egui::Context, mode: ThemeMode, res: &UiThemeResources) {
+    ctx.set_visuals(visuals_for(mode, res));
+}
+
 struct EditorApp {
     bridge: FrontendInputBridge,
     composition: Option<String>,
@@ -143,6 +448,8 @@ struct EditorApp {
     /// Local mirror for the button label and plain-text fallback only;
     /// core's highlight tier remains authoritative.
     highlight_enabled: bool,
+    resources: UiThemeResources,
+    applied_chrome: Option<ThemeMode>,
 }
 
 impl EditorApp {
@@ -162,10 +469,12 @@ impl EditorApp {
             spans: Vec::new(),
             frame_count: 0,
             highlight_enabled: true,
+            resources: UiThemeResources::embedded(),
+            applied_chrome: None,
         }
     }
 
-    fn apply_events(&mut self, events: &[CoreEvent]) {
+    fn apply_events(&mut self, ctx: &egui::Context, events: &[CoreEvent]) {
         for event in events {
             match event {
                 CoreEvent::LatencyStatsReport { stats, .. } => self.stats = Some(*stats),
@@ -173,32 +482,43 @@ impl EditorApp {
                     // The reason distinguishes a large-file degradation from a
                     // highlight-tier override; never promise "full highlight".
                     self.degraded_banner = Some(if reason.contains("highlight user") {
-                        format!(
-                            "{reason}；高亮已关闭 / 已回到自动档（大文件仍为视口范围高亮）"
-                        )
+                        format!("{reason}{}", self.resources.tr("degrade_reason_suffix", &[]))
                     } else {
                         reason.clone()
                     });
                 }
                 CoreEvent::ThemeChanged { theme, palette } => {
-                    // Only swap the palette; cached spans are redrawn on the
+                    // Only swap palette + chrome; cached spans are redrawn on the
                     // next frame without re-parsing, re-pulling or commands.
                     self.theme_mode = *theme;
                     self.palette = palette.clone();
+                    apply_chrome(ctx, *theme, &self.resources);
+                    self.applied_chrome = Some(*theme);
                 }
                 CoreEvent::HighlightSpansReady { spans, .. } => {
                     // Cache spans only; emitting commands here would loop.
                     self.spans = spans.clone();
                 }
                 CoreEvent::ReadOnlyWriteRejected { path, reason } => {
-                    self.notice =
-                        Some((format!("只读禁止写入: {} ({reason})", path.display()), None));
+                    self.notice = Some((
+                        self.resources.tr(
+                            "readonly_write_rejected",
+                            &[
+                                ("path", &path.display().to_string()),
+                                ("reason", &reason.to_string()),
+                            ],
+                        ),
+                        None,
+                    ));
                 }
                 CoreEvent::ExternalChangeDetected {
                     detection_id, ..
                 } => {
-                    self.notice =
-                        Some((format!("外部修改已检测 (id={detection_id})"), Some(*detection_id)));
+                    let id = detection_id.to_string();
+                    self.notice = Some((
+                        self.resources.tr("external_change_detected", &[("id", &id)]),
+                        Some(*detection_id),
+                    ));
                 }
                 _ => {}
             }
@@ -219,7 +539,7 @@ impl EditorApp {
                     match self.bridge.type_text(text, origin) {
                         Ok((seq, evs)) => {
                             self.pending_seq = Some(seq);
-                            self.apply_events(&evs);
+                            self.apply_events(ctx, &evs);
                         }
                         Err(err) => self.notice = Some((err.to_string(), None)),
                     }
@@ -233,9 +553,9 @@ impl EditorApp {
                                 .ime_composition_start(text.clone())
                                 .expect("composition start");
                             self.pending_seq = Some(seq);
-                            self.apply_events(&evs);
+                            self.apply_events(ctx, &evs);
                         } else if let Ok(evs) = self.bridge.ime_composition_update(text.clone()) {
-                            self.apply_events(&evs);
+                            self.apply_events(ctx, &evs);
                         }
                         self.composition = Some(text);
                     }
@@ -243,7 +563,7 @@ impl EditorApp {
                         match self.bridge.ime_composition_commit(text.clone()) {
                             Ok((seq, evs)) => {
                                 self.pending_seq = Some(seq);
-                                self.apply_events(&evs);
+                                self.apply_events(ctx, &evs);
                             }
                             Err(err) => self.notice = Some((err.to_string(), None)),
                         }
@@ -254,7 +574,7 @@ impl EditorApp {
                     // CompositionCancel below, per the mapping table).
                     egui::ImeEvent::Disabled => {
                         if let Ok(evs) = self.bridge.ime_composition_cancel() {
-                            self.apply_events(&evs);
+                            self.apply_events(ctx, &evs);
                         }
                         self.composition = None;
                     }
@@ -264,19 +584,19 @@ impl EditorApp {
                         egui::Key::Enter => {
                             if let Ok((seq, evs)) = self.bridge.press_enter() {
                                 self.pending_seq = Some(seq);
-                                self.apply_events(&evs);
+                                self.apply_events(ctx, &evs);
                             }
                         }
                         egui::Key::Backspace => {
                             if let Ok((seq, evs)) = self.bridge.press_backspace() {
                                 self.pending_seq = Some(seq);
-                                self.apply_events(&evs);
+                                self.apply_events(ctx, &evs);
                             }
                         }
                         egui::Key::Delete => {
                             if let Ok((seq, evs)) = self.bridge.press_delete_forward() {
                                 self.pending_seq = Some(seq);
-                                self.apply_events(&evs);
+                                self.apply_events(ctx, &evs);
                             }
                         }
                         egui::Key::Z if modifiers.ctrl => {
@@ -286,12 +606,12 @@ impl EditorApp {
                                 self.bridge.undo_shortcut()
                             };
                             if let Ok(evs) = result {
-                                self.apply_events(&evs);
+                                self.apply_events(ctx, &evs);
                             }
                         }
                         egui::Key::Y if modifiers.ctrl => {
                             if let Ok(evs) = self.bridge.redo_shortcut() {
-                                self.apply_events(&evs);
+                                self.apply_events(ctx, &evs);
                             }
                         }
                         egui::Key::Escape => {
@@ -302,7 +622,7 @@ impl EditorApp {
                                 self.bridge.escape_cursors()
                             };
                             if let Ok(evs) = evs {
-                                self.apply_events(&evs);
+                                self.apply_events(ctx, &evs);
                             }
                         }
                         _ => {}
@@ -320,7 +640,7 @@ impl EditorApp {
                             .map(|l| l.start_byte);
                         if let Some(offset) = offset {
                             if let Ok(evs) = self.bridge.alt_click(offset) {
-                                self.apply_events(&evs);
+                                self.apply_events(ctx, &evs);
                             }
                         }
                     }
@@ -331,73 +651,95 @@ impl EditorApp {
     }
 
     fn render_ui(&mut self, ctx: &egui::Context) {
-        egui::TopBottomPanel::top("banners").show(ctx, |ui| {
-            if let Some(banner) = &self.degraded_banner {
-                ui.colored_label(egui::Color32::YELLOW, format!("降级模式: {banner}"));
-            }
-            if let Some((text, detection_id)) = &self.notice.clone() {
-                ui.horizontal(|ui| {
-                    ui.colored_label(egui::Color32::LIGHT_RED, text);
-                    if let Some(id) = detection_id {
-                        if ui.button("重新加载").clicked() {
-                            let evs = self
-                                .bridge
-                                .execute(CoreCommand::ResolveExternalChange {
-                                    detection_id: *id,
-                                    choice: ExternalChangeChoice::Reload,
-                                })
-                                .expect("resolve");
-                            self.apply_events(&evs);
-                            self.notice = None;
+        let c = self.resources.chrome_for(self.theme_mode);
+        egui::TopBottomPanel::top("banners")
+            .frame(
+                egui::Frame::default()
+                    .fill(c.gutter_background)
+                    .stroke(egui::Stroke::new(1.0_f32, c.border)),
+            )
+            .show(ctx, |ui| {
+                if let Some(banner) = &self.degraded_banner {
+                    let text = format!(
+                        "{}{}",
+                        self.resources.tr("degrade_banner_prefix", &[]),
+                        banner
+                    );
+                    ui.colored_label(c.banner_foreground, text);
+                }
+                if let Some((text, detection_id)) = &self.notice.clone() {
+                    ui.horizontal(|ui| {
+                        ui.colored_label(c.notice_foreground, text);
+                        if let Some(id) = detection_id {
+                            let reload = self.resources.tr("reload_button", &[]);
+                            if ui.button(reload).clicked() {
+                                let evs = self
+                                    .bridge
+                                    .execute(CoreCommand::ResolveExternalChange {
+                                        detection_id: *id,
+                                        choice: ExternalChangeChoice::Reload,
+                                    })
+                                    .expect("resolve");
+                                self.apply_events(ctx, &evs);
+                                self.notice = None;
+                            }
+                            let keep_editing = self.resources.tr("keep_editing_button", &[]);
+                            if ui.button(keep_editing).clicked() {
+                                let evs = self
+                                    .bridge
+                                    .execute(CoreCommand::ResolveExternalChange {
+                                        detection_id: *id,
+                                        choice: ExternalChangeChoice::KeepEditing,
+                                    })
+                                    .expect("resolve");
+                                self.apply_events(ctx, &evs);
+                                self.notice = None;
+                            }
                         }
-                        if ui.button("继续编辑").clicked() {
-                            let evs = self
-                                .bridge
-                                .execute(CoreCommand::ResolveExternalChange {
-                                    detection_id: *id,
-                                    choice: ExternalChangeChoice::KeepEditing,
-                                })
-                                .expect("resolve");
-                            self.apply_events(&evs);
-                            self.notice = None;
+                    });
+                }
+                ui.horizontal(|ui| {
+                    let theme_key = match self.theme_mode {
+                        ThemeMode::Light => "theme_switch_to_dark",
+                        ThemeMode::Dark => "theme_switch_to_light",
+                    };
+                    let theme_label = self.resources.tr(theme_key, &[]);
+                    if ui.button(theme_label).clicked() {
+                        let theme = match self.theme_mode {
+                            ThemeMode::Light => ThemeMode::Dark,
+                            ThemeMode::Dark => ThemeMode::Light,
+                        };
+                        if let Ok(evs) = self.bridge.execute(CoreCommand::SetTheme { theme }) {
+                            self.apply_events(ctx, &evs);
+                        }
+                    }
+                    let highlight_key = if self.highlight_enabled {
+                        "highlight_disable_button"
+                    } else {
+                        "highlight_enable_button"
+                    };
+                    let highlight_label = self.resources.tr(highlight_key, &[]);
+                    if ui.button(highlight_label).clicked() {
+                        let enabled = !self.highlight_enabled;
+                        if let Ok(evs) = self
+                            .bridge
+                            .execute(CoreCommand::SetHighlightEnabled { enabled })
+                        {
+                            self.apply_events(ctx, &evs);
+                            // Only the button mirror flips; core owns the tier.
+                            self.highlight_enabled = enabled;
                         }
                     }
                 });
-            }
-            ui.horizontal(|ui| {
-                let theme_label = match self.theme_mode {
-                    ThemeMode::Light => "暗色主题",
-                    ThemeMode::Dark => "亮色主题",
-                };
-                if ui.button(theme_label).clicked() {
-                    let theme = match self.theme_mode {
-                        ThemeMode::Light => ThemeMode::Dark,
-                        ThemeMode::Dark => ThemeMode::Light,
-                    };
-                    if let Ok(evs) = self.bridge.execute(CoreCommand::SetTheme { theme }) {
-                        self.apply_events(&evs);
-                    }
-                }
-                let highlight_label = if self.highlight_enabled {
-                    "关闭高亮"
-                } else {
-                    "开启高亮"
-                };
-                if ui.button(highlight_label).clicked() {
-                    let enabled = !self.highlight_enabled;
-                    if let Ok(evs) = self
-                        .bridge
-                        .execute(CoreCommand::SetHighlightEnabled { enabled })
-                    {
-                        self.apply_events(&evs);
-                        // Only the button mirror flips; core owns the tier.
-                        self.highlight_enabled = enabled;
-                    }
-                }
             });
-        });
 
-        egui::CentralPanel::default().show(ctx, |ui| {
+        egui::CentralPanel::default()
+            .frame(
+                egui::Frame::default()
+                    .fill(c.background)
+                    .stroke(egui::Stroke::new(1.0_f32, c.border)),
+            )
+            .show(ctx, |ui| {
             let slice = self
                 .bridge
                 .document()
@@ -405,48 +747,58 @@ impl EditorApp {
                 .expect("viewport slice");
             self.bridge.cache_viewport(slice.clone());
             ui.spacing_mut().item_spacing.y = 0.0;
-            ui.horizontal(|ui| {
+            // horizontal_top allocates the full available height; plain
+            // horizontal only allocates interact_size.y and clips the editor.
+            ui.horizontal_top(|ui| {
                 // Folding gutter: one marker per fold range in the slice.
                 ui.vertical(|ui| {
                     for fold in &slice.folds {
                         let marker = if fold.collapsed { "▸" } else { "▾" };
                         let start = fold.start_line;
                         if ui
-                            .selectable_label(false, format!("{:>3} {marker}", start + 1))
+                            .selectable_label(
+                                false,
+                                egui::RichText::new(format!("{:>3} {marker}", start + 1))
+                                    .color(c.gutter_foreground),
+                            )
                             .clicked()
                         {
                             let evs = self
                                 .bridge
                                 .execute(CoreCommand::ToggleFold { line: start })
                                 .expect("toggle fold");
-                            self.apply_events(&evs);
+                            self.apply_events(ctx, &evs);
                         }
                     }
                 });
                 // Text layer: monospace, one row per viewport line, colored by
                 // cached highlight spans (plain-text fallback when disabled).
                 egui::ScrollArea::vertical().show(ui, |ui| {
-                    for line in &slice.lines {
-                        if self.highlight_enabled {
-                            ui.horizontal(|ui| {
-                                // Zero spacing keeps monospace columns aligned.
-                                ui.spacing_mut().item_spacing.x = 0.0;
-                                for (piece, slot) in line_segments(line, &self.spans) {
-                                    let mut rt = egui::RichText::new(piece).monospace();
-                                    if let Some(slot) = slot {
-                                        if let Some(color) = self.palette.slots.get(&slot) {
-                                            rt = rt.color(egui::Color32::from_rgb(
-                                                color.r, color.g, color.b,
-                                            ));
+                    // ScrollArea's content_ui inherits the parent horizontal layout;
+                    // force top_down so each viewport line occupies its own row.
+                    ui.with_layout(egui::Layout::top_down(egui::Align::LEFT), |ui| {
+                        for line in &slice.lines {
+                            if self.highlight_enabled {
+                                ui.horizontal(|ui| {
+                                    // Zero spacing keeps monospace columns aligned.
+                                    ui.spacing_mut().item_spacing.x = 0.0;
+                                    for (piece, slot) in line_segments(line, &self.spans) {
+                                        let mut rt = egui::RichText::new(piece).monospace();
+                                        if let Some(slot) = slot {
+                                            if let Some(color) = self.palette.slots.get(&slot) {
+                                                rt = rt.color(egui::Color32::from_rgb(
+                                                    color.r, color.g, color.b,
+                                                ));
+                                            }
                                         }
+                                        ui.label(rt);
                                     }
-                                    ui.label(rt);
-                                }
-                            });
-                        } else {
-                            ui.monospace(&line.text);
+                                });
+                            } else {
+                                ui.monospace(&line.text);
+                            }
                         }
-                    }
+                    });
                 });
             });
             // Preedit overlay: separate layer above the text.
@@ -456,7 +808,8 @@ impl EditorApp {
                     .fixed_pos(egui::pos2(80.0, 24.0))
                     .show(ctx, |ui| {
                         egui::Frame::default()
-                            .fill(egui::Color32::from_rgb(40, 40, 60))
+                            .fill(c.preedit_background)
+                            .stroke(egui::Stroke::new(1.0_f32, c.preedit_border))
                             .show(ui, |ui| {
                                 ui.monospace(egui::RichText::new(preedit).underline());
                             });
@@ -464,7 +817,13 @@ impl EditorApp {
             }
         });
 
-        egui::TopBottomPanel::bottom("output").show(ctx, |ui| {
+        egui::TopBottomPanel::bottom("output")
+            .frame(
+                egui::Frame::default()
+                    .fill(c.gutter_background)
+                    .stroke(egui::Stroke::new(1.0_f32, c.border)),
+            )
+            .show(ctx, |ui| {
             if let Some(stats) = &self.stats {
                 ui.monospace(format!(
                     "LatencyStats p50={}.{:03}ms p95={}.{:03}ms p99={}.{:03}ms count={} over_budget={}",
@@ -474,13 +833,15 @@ impl EditorApp {
                     stats.count, stats.over_budget_count
                 ));
             } else {
-                ui.monospace("输出面板: 键入后显示 LatencyStatsReport (p50/p95/p99)");
+                ui.monospace(self.resources.tr("output_panel_title", &[]));
             }
             let mem = self.bridge.document().memory_budget_report();
+            let core_mib = format!("{:.1}", mem.total_core_estimate_bytes as f64 / 1048576.0);
+            let rope_mib = format!("{:.1}", mem.rope_bytes as f64 / 1048576.0);
             ui.monospace(format!(
-                "core 空闲估算 {:.1} MiB (rope {:.1} MiB)",
-                mem.total_core_estimate_bytes as f64 / 1048576.0,
-                mem.rope_bytes as f64 / 1048576.0
+                "{} {}",
+                self.resources.tr("core_estimate_label", &[("core", &core_mib)]),
+                self.resources.tr("rope_estimate_label", &[("rope", &rope_mib)])
             ));
         });
     }
@@ -488,12 +849,16 @@ impl EditorApp {
 
 impl eframe::App for EditorApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        if self.applied_chrome != Some(self.theme_mode) {
+            apply_chrome(ctx, self.theme_mode, &self.resources);
+            self.applied_chrome = Some(self.theme_mode);
+        }
         self.process_input(ctx);
         self.render_ui(ctx);
         // Frame committed: report render submission (double-clock step 2).
         let seq = self.pending_seq.take();
         if let Ok(evs) = self.bridge.render_frame_submitted(seq, now_ns()) {
-            self.apply_events(&evs);
+            self.apply_events(ctx, &evs);
         }
         let _ = self.bridge.document().run_idle_step();
         self.frame_count = (self.frame_count + 1) % HIGHLIGHT_POLL_INTERVAL_FRAMES;
@@ -502,11 +867,38 @@ impl eframe::App for EditorApp {
                 first_line: self.first_line,
                 line_count: VISIBLE_LINES,
             }) {
-                self.apply_events(&evs);
+                self.apply_events(ctx, &evs);
             }
         }
         ctx.request_repaint();
     }
+}
+
+/// Register a CJK fallback font so the 18 Chinese resource labels and CJK
+/// source comments render instead of egui's default ProggyClean tofu.
+fn install_cjk_font(ctx: &egui::Context) {
+    let candidates = [
+        "C:/Windows/Fonts/msyh.ttc",
+        "C:/Windows/Fonts/Deng.ttf",
+        "C:/Windows/Fonts/simhei.ttf",
+        "/System/Library/Fonts/PingFang.ttc",
+        "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
+    ];
+    let Some(bytes) = candidates.iter().find_map(|path| std::fs::read(path).ok()) else {
+        return;
+    };
+    let mut fonts = egui::FontDefinitions::default();
+    fonts
+        .font_data
+        .insert("shimotsuki-cjk".to_owned(), egui::FontData::from_owned(bytes));
+    for family in [egui::FontFamily::Proportional, egui::FontFamily::Monospace] {
+        fonts
+            .families
+            .entry(family)
+            .or_default()
+            .push("shimotsuki-cjk".to_owned());
+    }
+    ctx.set_fonts(fonts);
 }
 
 fn main() -> Result<(), eframe::Error> {
@@ -527,9 +919,10 @@ fn main() -> Result<(), eframe::Error> {
     eframe::run_native(
         "shimotsuki-frontend",
         options,
-        Box::new(move |_cc| {
+        Box::new(move |cc| {
+            install_cjk_font(&cc.egui_ctx);
             let mut app = EditorApp::new(doc);
-            app.apply_events(&events);
+            app.apply_events(&cc.egui_ctx, &events);
             Ok(Box::new(app))
         }),
     )

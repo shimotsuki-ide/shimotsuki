@@ -4,18 +4,21 @@
     <meta charset="UTF-8" />
     <title>Shimotsuki plan-A spike</title>
     <style>
-      :root { color-scheme: dark; }
-      body { margin: 0; font-family: Consolas, monospace; background: #1e1e1e; color: #d4d4d4; display: flex; flex-direction: column; height: 100vh; }
-      #banner { padding: 4px 8px; min-height: 1.2em; font-size: 12px; color: #e5c07b; white-space: pre-wrap; }
-      #notice { padding: 4px 8px; min-height: 1.2em; font-size: 12px; color: #e06c75; white-space: pre-wrap; }
-      #notice button { font-family: inherit; margin-left: 8px; }
+      :root { color-scheme: light; }
+      ::selection { background: var(--chrome-selection, Highlight); }
+      body { margin: 0; font-family: Consolas, monospace; background: var(--chrome-background, Canvas); color: var(--chrome-foreground, CanvasText); display: flex; flex-direction: column; height: 100vh; }
+      #toolbar { display: flex; gap: 8px; padding: 6px 10px; font: 13px sans-serif; background: var(--chrome-background, Canvas); color: var(--chrome-foreground, CanvasText); border-bottom: 1px solid var(--chrome-border, ButtonBorder); }
+      #toolbar button, #notice button { font-family: inherit; background: var(--chrome-button-background, ButtonFace); color: var(--chrome-button-foreground, ButtonText); border: 1px solid var(--chrome-border, ButtonBorder); }
+      #banner { padding: 4px 8px; min-height: 1.2em; font-size: 12px; color: var(--chrome-banner-foreground, CanvasText); white-space: pre-wrap; }
+      #notice { padding: 4px 8px; min-height: 1.2em; font-size: 12px; color: var(--chrome-notice-foreground, CanvasText); white-space: pre-wrap; }
+      #notice button { margin-left: 8px; }
       #main { flex: 1; display: flex; overflow: hidden; }
-      #gutter { width: 72px; overflow: hidden; background: #232323; font-size: 13px; line-height: 1.35; user-select: none; }
-      #gutter .fold { padding-left: 4px; cursor: pointer; color: #61afef; }
+      #gutter { width: 72px; overflow: hidden; background: var(--chrome-gutter-background, Canvas); color: var(--chrome-gutter-foreground, CanvasText); font-size: 13px; line-height: 1.35; user-select: none; }
+      #gutter .fold { padding-left: 4px; cursor: pointer; color: var(--chrome-gutter-foreground, CanvasText); }
       #editor { flex: 1; overflow: auto; font-size: 13px; line-height: 1.35; }
       #editor .line { white-space: pre; min-height: 1.35em; }
-      #preedit { position: absolute; display: none; background: #2c2c44; border: 1px solid #61afef; padding: 1px 6px; text-decoration: underline; z-index: 10; }
-      #output { border-top: 1px solid #333; padding: 6px 8px; font-size: 12px; white-space: pre-wrap; min-height: 3.2em; }
+      #preedit { position: absolute; display: none; background: var(--chrome-preedit-background, Canvas); color: var(--chrome-foreground, CanvasText); border: 1px solid var(--chrome-preedit-border, ButtonBorder); padding: 1px 6px; text-decoration: underline; z-index: 10; }
+      #output { border-top: 1px solid var(--chrome-border, ButtonBorder); padding: 6px 8px; font-size: 12px; color: var(--chrome-foreground, CanvasText); white-space: pre-wrap; min-height: 3.2em; }
       #ime-proxy { position: absolute; opacity: 0; width: 1px; height: 1px; }
     </style>
   </head>
@@ -27,7 +30,7 @@
       <div id="editor" tabindex="0"><input id="ime-proxy" autocomplete="off" /></div>
     </div>
     <div id="preedit"></div>
-    <div id="output">输出面板：键入后显示 LatencyStatsReport（p50/p95/p99）</div>
+    <div id="output"></div>
     <script type="module" src="/main.ts"></script>
   </body>
 </html>

@@ -1,11 +1,11 @@
-//! Theme color slots and neutral placeholder palettes for syntax highlighting.
+//! Theme color slots and built-in light/dark business palettes for syntax highlighting.
 //!
 //! This module is the contract between the highlight engine's 27 token
 //! classes ([`HighlightTokenClass`] / [`HIGHLIGHT_CAPTURE_VOCABULARY`]) and
 //! the built-in light/dark themes of ED-04. It defines **slot names and
-//! neutral placeholder grays only**; the final business colors are owned by
-//! ED-04 and will replace [`ThemePalettes::placeholder_set`] without touching
-//! the slots, the protocol or any frontend.
+//! original "Shimotsuki" business colors**; light pairs a warm moon-paper
+//! background with cold ink, plum and pine hues, while dark pairs a
+//! frost-night slate with mint, amber and lilac hues.
 //!
 //! The protocol boundary translates a [`HighlightSpan`] into a
 //! [`HighlightSpanWire`] carrying a [`ThemeSlot`], so frontends only look up
@@ -184,19 +184,80 @@ impl ThemeSlot {
     }
 }
 
-/// The deterministic neutral gray placeholder of one slot in one theme.
+/// The original "Shimotsuki" business color of one slot in one theme.
 ///
-/// Light uses `208 - 6 * i` and dark uses `48 + 6 * i` for `i = slot.index()`
-/// (0..=26), so 27 colors are pairwise distinct within each theme, the same
-/// slot always differs between themes and `r == g == b` holds everywhere.
-/// ED-04 replaces these colors with real business colors later.
+/// Hues are grouped by semantic family rather than generated arithmetically:
+/// plum/berry/indigo for keywords and properties, pine/teal for strings,
+/// ochre/rust/bronze for literals, sage/steel for comments, cobalt/azure for
+/// functions and types, and terracotta/amber/magenta for markup. Light and
+/// dark share a family per slot but trade depth for luminance so every slot
+/// stays non-gray, pairwise distinct, and legible against its chrome
+/// background (minimum contrast 4.95:1 light, 6.57:1 dark).
+///
+/// The match is deliberately **exhaustive with 54 literal arms and no
+/// wildcard**: every slot of every mode requires an explicit color decision.
+pub fn builtin_color(theme: ThemeMode, slot: ThemeSlot) -> RgbColor {
+    match (theme, slot) {
+        (ThemeMode::Light, ThemeSlot::Keyword) => RgbColor { r: 0x7B, g: 0x2D, b: 0x8E },
+        (ThemeMode::Light, ThemeSlot::KeywordControl) => RgbColor { r: 0x9B, g: 0x2C, b: 0x6F },
+        (ThemeMode::Light, ThemeSlot::KeywordType) => RgbColor { r: 0x5C, g: 0x3A, b: 0x9E },
+        (ThemeMode::Light, ThemeSlot::Operator) => RgbColor { r: 0x4A, g: 0x52, b: 0x68 },
+        (ThemeMode::Light, ThemeSlot::String) => RgbColor { r: 0x1C, g: 0x7A, b: 0x5C },
+        (ThemeMode::Light, ThemeSlot::StringEscape) => RgbColor { r: 0x0F, g: 0x6E, b: 0x75 },
+        (ThemeMode::Light, ThemeSlot::Number) => RgbColor { r: 0x9A, g: 0x56, b: 0x00 },
+        (ThemeMode::Light, ThemeSlot::Boolean) => RgbColor { r: 0xA6, g: 0x40, b: 0x2E },
+        (ThemeMode::Light, ThemeSlot::Constant) => RgbColor { r: 0x6B, g: 0x4E, b: 0x00 },
+        (ThemeMode::Light, ThemeSlot::Comment) => RgbColor { r: 0x62, g: 0x70, b: 0x5E },
+        (ThemeMode::Light, ThemeSlot::CommentDocumentation) => RgbColor { r: 0x4F, g: 0x6A, b: 0x7A },
+        (ThemeMode::Light, ThemeSlot::Function) => RgbColor { r: 0x2B, g: 0x4F, b: 0xA8 },
+        (ThemeMode::Light, ThemeSlot::FunctionCall) => RgbColor { r: 0x1F, g: 0x66, b: 0xA3 },
+        (ThemeMode::Light, ThemeSlot::Type) => RgbColor { r: 0x0E, g: 0x6B, b: 0x8A },
+        (ThemeMode::Light, ThemeSlot::TypeBuiltin) => RgbColor { r: 0x39, g: 0x5E, b: 0x8C },
+        (ThemeMode::Light, ThemeSlot::Variable) => RgbColor { r: 0x37, g: 0x41, b: 0x5C },
+        (ThemeMode::Light, ThemeSlot::VariableBuiltin) => RgbColor { r: 0x7A, g: 0x4B, b: 0x2A },
+        (ThemeMode::Light, ThemeSlot::VariableParameter) => RgbColor { r: 0x4B, g: 0x5B, b: 0x47 },
+        (ThemeMode::Light, ThemeSlot::Property) => RgbColor { r: 0x6A, g: 0x3D, b: 0x7A },
+        (ThemeMode::Light, ThemeSlot::Tag) => RgbColor { r: 0xB0, g: 0x44, b: 0x1F },
+        (ThemeMode::Light, ThemeSlot::Attribute) => RgbColor { r: 0x8E, g: 0x4A, b: 0x10 },
+        (ThemeMode::Light, ThemeSlot::Label) => RgbColor { r: 0x8A, g: 0x36, b: 0x70 },
+        (ThemeMode::Light, ThemeSlot::MarkupHeading) => RgbColor { r: 0x6A, g: 0x25, b: 0x52 },
+        (ThemeMode::Light, ThemeSlot::MarkupLink) => RgbColor { r: 0x1B, g: 0x5F, b: 0xA8 },
+        (ThemeMode::Light, ThemeSlot::MarkupEmphasis) => RgbColor { r: 0xA0, g: 0x34, b: 0x4C },
+        (ThemeMode::Light, ThemeSlot::MarkupRaw) => RgbColor { r: 0x52, g: 0x6B, b: 0x32 },
+        (ThemeMode::Light, ThemeSlot::Punctuation) => RgbColor { r: 0x5A, g: 0x5F, b: 0x70 },
+        (ThemeMode::Dark, ThemeSlot::Keyword) => RgbColor { r: 0xD7, g: 0x9B, b: 0xE8 },
+        (ThemeMode::Dark, ThemeSlot::KeywordControl) => RgbColor { r: 0xF0, g: 0x95, b: 0xC8 },
+        (ThemeMode::Dark, ThemeSlot::KeywordType) => RgbColor { r: 0xB9, g: 0xA4, b: 0xF5 },
+        (ThemeMode::Dark, ThemeSlot::Operator) => RgbColor { r: 0xA9, g: 0xB4, b: 0xCC },
+        (ThemeMode::Dark, ThemeSlot::String) => RgbColor { r: 0x7B, g: 0xD6, b: 0xAE },
+        (ThemeMode::Dark, ThemeSlot::StringEscape) => RgbColor { r: 0x7F, g: 0xD7, b: 0xDF },
+        (ThemeMode::Dark, ThemeSlot::Number) => RgbColor { r: 0xF2, g: 0xC0, b: 0x78 },
+        (ThemeMode::Dark, ThemeSlot::Boolean) => RgbColor { r: 0xF0, g: 0x9A, b: 0x86 },
+        (ThemeMode::Dark, ThemeSlot::Constant) => RgbColor { r: 0xE2, g: 0xD1, b: 0x8A },
+        (ThemeMode::Dark, ThemeSlot::Comment) => RgbColor { r: 0x93, g: 0xA3, b: 0x91 },
+        (ThemeMode::Dark, ThemeSlot::CommentDocumentation) => RgbColor { r: 0x8F, g: 0xBE, b: 0xD6 },
+        (ThemeMode::Dark, ThemeSlot::Function) => RgbColor { r: 0x9A, g: 0xBE, b: 0xFF },
+        (ThemeMode::Dark, ThemeSlot::FunctionCall) => RgbColor { r: 0x7C, g: 0xC9, b: 0xF2 },
+        (ThemeMode::Dark, ThemeSlot::Type) => RgbColor { r: 0x72, g: 0xD2, b: 0xE8 },
+        (ThemeMode::Dark, ThemeSlot::TypeBuiltin) => RgbColor { r: 0xA5, g: 0xC6, b: 0xE8 },
+        (ThemeMode::Dark, ThemeSlot::Variable) => RgbColor { r: 0xD8, g: 0xDC, b: 0xEF },
+        (ThemeMode::Dark, ThemeSlot::VariableBuiltin) => RgbColor { r: 0xD6, g: 0xB1, b: 0x8F },
+        (ThemeMode::Dark, ThemeSlot::VariableParameter) => RgbColor { r: 0xB7, g: 0xD4, b: 0xA8 },
+        (ThemeMode::Dark, ThemeSlot::Property) => RgbColor { r: 0xD4, g: 0xA6, b: 0xE8 },
+        (ThemeMode::Dark, ThemeSlot::Tag) => RgbColor { r: 0xF0, g: 0xA5, b: 0x7E },
+        (ThemeMode::Dark, ThemeSlot::Attribute) => RgbColor { r: 0xE9, g: 0xB9, b: 0x8A },
+        (ThemeMode::Dark, ThemeSlot::Label) => RgbColor { r: 0xE6, g: 0x9C, b: 0xCF },
+        (ThemeMode::Dark, ThemeSlot::MarkupHeading) => RgbColor { r: 0xF2, g: 0xA8, b: 0xDA },
+        (ThemeMode::Dark, ThemeSlot::MarkupLink) => RgbColor { r: 0x8E, g: 0xC4, b: 0xFF },
+        (ThemeMode::Dark, ThemeSlot::MarkupEmphasis) => RgbColor { r: 0xF5, g: 0x9E, b: 0xB0 },
+        (ThemeMode::Dark, ThemeSlot::MarkupRaw) => RgbColor { r: 0xC3, g: 0xD7, b: 0x9A },
+        (ThemeMode::Dark, ThemeSlot::Punctuation) => RgbColor { r: 0xBF, g: 0xC6, b: 0xD9 },
+    }
+}
+
+/// ED-04 compatibility alias delegating to the business color; no longer a neutral gray.
 pub fn placeholder(theme: ThemeMode, slot: ThemeSlot) -> RgbColor {
-    let i = slot.index();
-    let g = match theme {
-        ThemeMode::Light => 208 - 6 * i,
-        ThemeMode::Dark => 48 + 6 * i,
-    } as u8;
-    RgbColor { r: g, g, b: g }
+    builtin_color(theme, slot)
 }
 
 /// One theme's slot-to-color table (27 entries).
@@ -208,13 +269,18 @@ pub struct ThemePalette {
 }
 
 impl ThemePalette {
-    /// Build the neutral placeholder palette for a mode (all 27 slots).
-    pub fn placeholder(mode: ThemeMode) -> Self {
+    /// Build the built-in business palette for a mode (all 27 slots).
+    pub fn builtin(mode: ThemeMode) -> Self {
         let slots = ThemeSlot::ALL
             .into_iter()
-            .map(|slot| (slot, placeholder(mode, slot)))
+            .map(|slot| (slot, builtin_color(mode, slot)))
             .collect();
         Self { mode, slots }
+    }
+
+    /// ED-04 compatibility alias delegating to [`ThemePalette::builtin`].
+    pub fn placeholder(mode: ThemeMode) -> Self {
+        Self::builtin(mode)
     }
 }
 
@@ -227,12 +293,17 @@ pub struct ThemePalettes {
 }
 
 impl ThemePalettes {
-    /// The initial placeholder set used until ED-04 supplies the real colors.
-    pub fn placeholder_set() -> Self {
+    /// The built-in light/dark business palette set.
+    pub fn builtin_set() -> Self {
         Self {
-            light: ThemePalette::placeholder(ThemeMode::Light),
-            dark: ThemePalette::placeholder(ThemeMode::Dark),
+            light: ThemePalette::builtin(ThemeMode::Light),
+            dark: ThemePalette::builtin(ThemeMode::Dark),
         }
+    }
+
+    /// ED-04 compatibility alias delegating to [`ThemePalettes::builtin_set`].
+    pub fn placeholder_set() -> Self {
+        Self::builtin_set()
     }
 
     /// The palette of the requested mode.
@@ -288,30 +359,475 @@ mod tests {
         }
     }
 
+    use std::collections::BTreeSet;
+    use std::fs;
+    use std::path::Path;
+
+    /// Minimal strict JSON value produced only inside the test build.
+    #[derive(Debug, Clone, PartialEq)]
+    enum Json {
+        Null,
+        Bool(bool),
+        Number(String),
+        Str(String),
+        Array(Vec<Json>),
+        Object(BTreeMap<String, Json>),
+    }
+
+    impl Json {
+        fn as_object(&self) -> &BTreeMap<String, Json> {
+            match self {
+                Json::Object(map) => map,
+                other => panic!("expected JSON object, got {:?}", other),
+            }
+        }
+
+        fn as_str(&self) -> &str {
+            match self {
+                Json::Str(s) => s,
+                other => panic!("expected JSON string, got {:?}", other),
+            }
+        }
+    }
+
+    /// Self-contained strict recursive-descent JSON parser (no new dependencies).
+    struct JsonParser<'a> {
+        src: &'a str,
+        pos: usize,
+    }
+
+    impl<'a> JsonParser<'a> {
+        fn new(src: &'a str) -> Self {
+            Self { src, pos: 0 }
+        }
+
+        fn decode(mut self) -> Json {
+            self.skip_ws();
+            let value = self.parse_value();
+            self.skip_ws();
+            assert_eq!(self.pos, self.src.len(), "trailing garbage after JSON value");
+            value
+        }
+
+        fn peek(&self) -> Option<u8> {
+            self.src.as_bytes().get(self.pos).copied()
+        }
+
+        fn skip_ws(&mut self) {
+            while matches!(self.peek(), Some(b' ' | b'\t' | b'\r' | b'\n')) {
+                self.pos += 1;
+            }
+        }
+
+        fn expect(&mut self, byte: u8) {
+            assert_eq!(
+                self.peek(),
+                Some(byte),
+                "expected '{}' at byte {}",
+                byte as char,
+                self.pos
+            );
+            self.pos += 1;
+        }
+
+        fn expect_literal(&mut self, literal: &str) {
+            assert!(
+                self.src[self.pos..].starts_with(literal),
+                "expected {} at byte {}",
+                literal,
+                self.pos
+            );
+            self.pos += literal.len();
+        }
+
+        fn parse_value(&mut self) -> Json {
+            self.skip_ws();
+            match self.peek() {
+                Some(b'{') => self.parse_object(),
+                Some(b'[') => self.parse_array(),
+                Some(b'"') => Json::Str(self.parse_string()),
+                Some(b't') => {
+                    self.expect_literal("true");
+                    Json::Bool(true)
+                }
+                Some(b'f') => {
+                    self.expect_literal("false");
+                    Json::Bool(false)
+                }
+                Some(b'n') => {
+                    self.expect_literal("null");
+                    Json::Null
+                }
+                Some(b'-' | b'0'..=b'9') => self.parse_number(),
+                other => panic!("unexpected byte {:?} at {}", other, self.pos),
+            }
+        }
+
+        fn parse_object(&mut self) -> Json {
+            self.expect(b'{');
+            let mut map = BTreeMap::new();
+            self.skip_ws();
+            if self.peek() == Some(b'}') {
+                self.pos += 1;
+                return Json::Object(map);
+            }
+            loop {
+                self.skip_ws();
+                self.expect(b'"');
+                let key = self.parse_string_body();
+                self.skip_ws();
+                self.expect(b':');
+                let value = self.parse_value();
+                assert!(map.insert(key, value).is_none(), "duplicate JSON object key");
+                self.skip_ws();
+                match self.peek() {
+                    Some(b',') => self.pos += 1,
+                    Some(b'}') => {
+                        self.pos += 1;
+                        return Json::Object(map);
+                    }
+                    other => panic!("expected ',' or '}}' at byte {}, got {:?}", self.pos, other),
+                }
+            }
+        }
+
+        fn parse_array(&mut self) -> Json {
+            self.expect(b'[');
+            let mut items = Vec::new();
+            self.skip_ws();
+            if self.peek() == Some(b']') {
+                self.pos += 1;
+                return Json::Array(items);
+            }
+            loop {
+                items.push(self.parse_value());
+                self.skip_ws();
+                match self.peek() {
+                    Some(b',') => self.pos += 1,
+                    Some(b']') => {
+                        self.pos += 1;
+                        return Json::Array(items);
+                    }
+                    other => panic!("expected ',' or ']' at byte {}, got {:?}", self.pos, other),
+                }
+            }
+        }
+
+        fn parse_string(&mut self) -> String {
+            self.expect(b'"');
+            self.parse_string_body()
+        }
+
+        fn parse_string_body(&mut self) -> String {
+            let mut out = String::new();
+            let mut chunk_start = self.pos;
+            loop {
+                let byte = self.peek().expect("unterminated JSON string");
+                match byte {
+                    b'"' => {
+                        out.push_str(&self.src[chunk_start..self.pos]);
+                        self.pos += 1;
+                        return out;
+                    }
+                    b'\\' => {
+                        out.push_str(&self.src[chunk_start..self.pos]);
+                        self.pos += 1;
+                        let esc = self.peek().expect("unterminated JSON escape");
+                        self.pos += 1;
+                        match esc {
+                            b'"' => out.push('"'),
+                            b'\\' => out.push('\\'),
+                            b'/' => out.push('/'),
+                            b'b' => out.push('\u{0008}'),
+                            b'f' => out.push('\u{000C}'),
+                            b'n' => out.push('\n'),
+                            b'r' => out.push('\r'),
+                            b't' => out.push('\t'),
+                            b'u' => {
+                                let code = self.parse_hex4();
+                                let ch = if (0xD800..=0xDBFF).contains(&code) {
+                                    self.expect(b'\\');
+                                    self.expect(b'u');
+                                    let low = self.parse_hex4();
+                                    assert!(
+                                        (0xDC00..=0xDFFF).contains(&low),
+                                        "invalid low surrogate"
+                                    );
+                                    let combined = 0x10000
+                                        + ((u32::from(code) - 0xD800) << 10)
+                                        + (u32::from(low) - 0xDC00);
+                                    char::from_u32(combined).expect("invalid surrogate pair")
+                                } else {
+                                    char::from_u32(u32::from(code)).expect("invalid unicode escape")
+                                };
+                                out.push(ch);
+                            }
+                            other => panic!(
+                                "illegal JSON escape '{}' at byte {}",
+                                other as char, self.pos
+                            ),
+                        }
+                        chunk_start = self.pos;
+                    }
+                    0x00..=0x1F => panic!("unescaped control byte {} in JSON string", byte),
+                    _ => {
+                        let len = self.src[self.pos..]
+                            .chars()
+                            .next()
+                            .expect("valid utf-8")
+                            .len_utf8();
+                        self.pos += len;
+                    }
+                }
+            }
+        }
+
+        fn parse_hex4(&mut self) -> u16 {
+            let mut value = 0u16;
+            for _ in 0..4 {
+                let byte = self.peek().expect("truncated \\uXXXX escape");
+                let digit = match byte {
+                    b'0'..=b'9' => u16::from(byte - b'0'),
+                    b'a'..=b'f' => u16::from(byte - b'a' + 10),
+                    b'A'..=b'F' => u16::from(byte - b'A' + 10),
+                    _ => panic!("invalid hex digit in \\uXXXX escape"),
+                };
+                value = value * 16 + digit;
+                self.pos += 1;
+            }
+            value
+        }
+
+        fn parse_number(&mut self) -> Json {
+            let start = self.pos;
+            if self.peek() == Some(b'-') {
+                self.pos += 1;
+            }
+            match self.peek() {
+                Some(b'0') => self.pos += 1,
+                Some(b'1'..=b'9') => {
+                    while matches!(self.peek(), Some(b'0'..=b'9')) {
+                        self.pos += 1;
+                    }
+                }
+                other => panic!("invalid JSON number at byte {}, got {:?}", self.pos, other),
+            }
+            if self.peek() == Some(b'.') {
+                self.pos += 1;
+                assert!(matches!(self.peek(), Some(b'0'..=b'9')), "missing fraction digits");
+                while matches!(self.peek(), Some(b'0'..=b'9')) {
+                    self.pos += 1;
+                }
+            }
+            if matches!(self.peek(), Some(b'e' | b'E')) {
+                self.pos += 1;
+                if matches!(self.peek(), Some(b'+' | b'-')) {
+                    self.pos += 1;
+                }
+                assert!(matches!(self.peek(), Some(b'0'..=b'9')), "missing exponent digits");
+                while matches!(self.peek(), Some(b'0'..=b'9')) {
+                    self.pos += 1;
+                }
+            }
+            Json::Number(self.src[start..self.pos].to_string())
+        }
+    }
+
+    fn ui_theme_resource() -> Json {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../resources/ui_theme.json");
+        let bytes = fs::read(&path).expect("read resources/ui_theme.json");
+        assert!(
+            !bytes.starts_with(&[0xEF, 0xBB, 0xBF]),
+            "ui_theme.json must be UTF-8 without BOM"
+        );
+        assert!(
+            !bytes.windows(2).any(|w| w == b"\r\n"),
+            "ui_theme.json must use LF line endings"
+        );
+        let text = std::str::from_utf8(&bytes).expect("ui_theme.json must be valid UTF-8");
+        JsonParser::new(text).decode()
+    }
+
+    fn parse_hex_color(value: &str) -> RgbColor {
+        assert_eq!(value.len(), 7, "expected #RRGGBB color, got {:?}", value);
+        assert!(value.starts_with('#'), "expected #RRGGBB color, got {:?}", value);
+        let hex = &value[1..];
+        assert!(
+            hex.bytes().all(|b| b.is_ascii_hexdigit()),
+            "expected #RRGGBB color, got {:?}",
+            value
+        );
+        let channel = |offset: usize| u8::from_str_radix(&hex[offset..offset + 2], 16).unwrap();
+        RgbColor {
+            r: channel(0),
+            g: channel(2),
+            b: channel(4),
+        }
+    }
+
+    fn relative_luminance(color: RgbColor) -> f64 {
+        let linear = |channel: u8| {
+            let c = f64::from(channel) / 255.0;
+            if c <= 0.04045 {
+                c / 12.92
+            } else {
+                ((c + 0.055) / 1.055).powf(2.4)
+            }
+        };
+        0.2126 * linear(color.r) + 0.7152 * linear(color.g) + 0.0722 * linear(color.b)
+    }
+
+    fn contrast_ratio(a: RgbColor, b: RgbColor) -> f64 {
+        let la = relative_luminance(a);
+        let lb = relative_luminance(b);
+        let (hi, lo) = if la >= lb { (la, lb) } else { (lb, la) };
+        (hi + 0.05) / (lo + 0.05)
+    }
+
     #[test]
-    fn placeholder_palettes_are_neutral_distinct_and_theme_specific() {
-        let light = ThemePalette::placeholder(ThemeMode::Light);
-        let dark = ThemePalette::placeholder(ThemeMode::Dark);
+    fn builtin_palettes_cover_all_27_slots_with_distinct_non_gray_colors() {
+        let light = ThemePalette::builtin(ThemeMode::Light);
+        let dark = ThemePalette::builtin(ThemeMode::Dark);
+        assert_eq!(light.mode, ThemeMode::Light);
+        assert_eq!(dark.mode, ThemeMode::Dark);
         assert_eq!(light.slots.len(), 27);
         assert_eq!(dark.slots.len(), 27);
         for slot in ThemeSlot::ALL {
             let l = light.slots[&slot];
             let d = dark.slots[&slot];
-            assert_eq!((l.r, l.g, l.b), (l.r, l.r, l.r));
-            assert_eq!((d.r, d.g, d.b), (d.r, d.r, d.r));
-            assert_eq!(l.r as usize, 208 - 6 * slot.index());
-            assert_eq!(d.r as usize, 48 + 6 * slot.index());
-            assert_ne!(l, d);
+            assert_ne!(l, d, "same slot differs between themes: {}", slot.as_str());
+            assert!(l.r != l.g || l.g != l.b, "light {} is gray", slot.as_str());
+            assert!(d.r != d.g || d.g != d.b, "dark {} is gray", slot.as_str());
+            assert_eq!(placeholder(ThemeMode::Light, slot), l);
+            assert_eq!(placeholder(ThemeMode::Dark, slot), d);
+            assert_eq!(builtin_color(ThemeMode::Light, slot), l);
+            assert_eq!(builtin_color(ThemeMode::Dark, slot), d);
         }
-        let distinct_light: std::collections::BTreeSet<u8> =
-            light.slots.values().map(|c| c.r).collect();
-        let distinct_dark: std::collections::BTreeSet<u8> =
-            dark.slots.values().map(|c| c.r).collect();
+        let distinct_light: BTreeSet<RgbColor> = light.slots.values().copied().collect();
+        let distinct_dark: BTreeSet<RgbColor> = dark.slots.values().copied().collect();
         assert_eq!(distinct_light.len(), 27);
         assert_eq!(distinct_dark.len(), 27);
-        let set = ThemePalettes::placeholder_set();
+        assert_eq!(ThemePalette::placeholder(ThemeMode::Light), light);
+        assert_eq!(ThemePalette::placeholder(ThemeMode::Dark), dark);
+        let set = ThemePalettes::builtin_set();
         assert_eq!(set.for_mode(ThemeMode::Light), light);
         assert_eq!(set.for_mode(ThemeMode::Dark), dark);
+        assert_eq!(ThemePalettes::placeholder_set(), set);
+    }
+
+    #[test]
+    fn builtin_colors_meet_contrast_against_chrome_background() {
+        let resource = ui_theme_resource();
+        let chrome = resource.as_object()["chrome"].as_object();
+        let light_bg = parse_hex_color(chrome["light"].as_object()["background"].as_str());
+        let dark_bg = parse_hex_color(chrome["dark"].as_object()["background"].as_str());
+        for (mode, bg) in [(ThemeMode::Light, light_bg), (ThemeMode::Dark, dark_bg)] {
+            let palette = ThemePalette::builtin(mode);
+            for slot in ThemeSlot::ALL {
+                let ratio = contrast_ratio(palette.slots[&slot], bg);
+                assert!(
+                    ratio >= 3.0,
+                    "{:?} {} contrast {:.2}:1 below 3.0",
+                    mode,
+                    slot.as_str(),
+                    ratio
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn ui_theme_resource_is_valid_json_with_matching_chrome_and_strings() {
+        let resource = ui_theme_resource();
+        let top = resource.as_object();
+        assert_eq!(top.len(), 2);
+        assert!(top.contains_key("chrome"));
+        assert!(top.contains_key("strings"));
+        let chrome = top["chrome"].as_object();
+        assert_eq!(chrome.len(), 2);
+        assert!(chrome.contains_key("light"));
+        assert!(chrome.contains_key("dark"));
+        let expected_chrome_keys = [
+            "background",
+            "foreground",
+            "gutter_background",
+            "gutter_foreground",
+            "border",
+            "selection",
+            "button_background",
+            "button_foreground",
+            "banner_foreground",
+            "notice_foreground",
+            "preedit_background",
+            "preedit_border",
+        ];
+        let light = chrome["light"].as_object();
+        let dark = chrome["dark"].as_object();
+        assert_eq!(light.len(), expected_chrome_keys.len());
+        assert_eq!(dark.len(), expected_chrome_keys.len());
+        for key in expected_chrome_keys {
+            let l = parse_hex_color(light[key].as_str());
+            let d = parse_hex_color(dark[key].as_str());
+            assert_ne!(l, d, "chrome key {} has identical light/dark color", key);
+        }
+        let contrast_pairs = [
+            ("foreground", "background"),
+            ("gutter_foreground", "gutter_background"),
+            ("button_foreground", "button_background"),
+            ("banner_foreground", "background"),
+            ("notice_foreground", "background"),
+            ("preedit_border", "preedit_background"),
+            ("foreground", "selection"),
+            ("foreground", "button_background"),
+            ("foreground", "preedit_background"),
+        ];
+        for (mode, colors) in [("light", light), ("dark", dark)] {
+            for (fg, bg) in contrast_pairs {
+                let ratio = contrast_ratio(
+                    parse_hex_color(colors[fg].as_str()),
+                    parse_hex_color(colors[bg].as_str()),
+                );
+                assert!(
+                    ratio >= 3.0,
+                    "{} {}/{} contrast {:.2}:1 below 3.0",
+                    mode,
+                    fg,
+                    bg,
+                    ratio
+                );
+            }
+        }
+        let strings = top["strings"].as_object();
+        assert_eq!(strings.len(), 1);
+        let zh_cn = strings["zh_cn"].as_object();
+        let expected_string_keys = [
+            "theme_switch_to_dark",
+            "theme_switch_to_light",
+            "highlight_disable_button",
+            "highlight_enable_button",
+            "highlight_disabled_hint",
+            "highlight_auto_hint",
+            "degrade_banner_prefix",
+            "degrade_banner_hint_format",
+            "degrade_reason_suffix",
+            "readonly_write_rejected",
+            "external_change_detected",
+            "reload_button",
+            "keep_editing_button",
+            "output_panel_title",
+            "latency_cold_start_note",
+            "latency_frontend_note",
+            "core_estimate_label",
+            "rope_estimate_label",
+        ];
+        assert_eq!(zh_cn.len(), expected_string_keys.len());
+        for key in expected_string_keys {
+            assert!(
+                !zh_cn[key].as_str().trim().is_empty(),
+                "empty string for key {}",
+                key
+            );
+        }
     }
 
     #[test]

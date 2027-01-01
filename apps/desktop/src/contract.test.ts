@@ -12,12 +12,19 @@
 import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
 import { describe, expect, it } from "vitest";
-import type { CoreCommand, CoreEvent } from "../../../crates/protocol/bindings/ed01";
+import type { CoreCommand, CoreEvent, LatencyStats } from "../../../crates/protocol/bindings/ed01";
 import { FrontendInputBridge } from "./editor_input";
 import {
+  applyChrome,
+  applyStrings,
   byteToUtf16Map,
+  chromeVariables,
+  degradeBannerText,
+  formatLatencyOutput,
   pickInnermostSpan,
+  renderOutputText,
   splitLineIntoColoredSegments,
+  tr,
   utf8CharByteLength,
 } from "./main";
 
@@ -464,5 +471,100 @@ describe("plan-A UTF-8↔UTF-16 highlight segmentation", () => {
     expect(splitLineIntoColoredSegments(line, crossLine, null)).toEqual([
       { text, slot: null, color: null },
     ]);
+  });
+});
+
+describe("ED-04 read-only ui_theme.json resource and chrome/string externalization", () => {
+  const uiTheme = JSON.parse(
+    readFileSync(resolve(process.cwd(), "../../resources/ui_theme.json"), "utf-8"),
+  ) as {
+    chrome: Record<"light" | "dark", Record<string, string>>;
+    strings: { zh_cn: Record<string, string> };
+  };
+
+  it("ships 12 identical chrome keys with distinct light/dark #RRGGBB values and 18 non-empty strings", () => {
+    const lightKeys = Object.keys(uiTheme.chrome.light).sort();
+    const darkKeys = Object.keys(uiTheme.chrome.dark).sort();
+    expect(lightKeys).toHaveLength(12);
+    expect(darkKeys).toEqual(lightKeys);
+    for (const key of lightKeys) {
+      expect(uiTheme.chrome.light[key]).toMatch(/^#[0-9A-Fa-f]{6}$/);
+      expect(uiTheme.chrome.dark[key]).toMatch(/^#[0-9A-Fa-f]{6}$/);
+      expect(uiTheme.chrome.dark[key]).not.toBe(uiTheme.chrome.light[key]);
+    }
+    const stringKeys = Object.keys(uiTheme.strings.zh_cn);
+    expect(stringKeys).toHaveLength(18);
+    for (const key of stringKeys) {
+      expect(uiTheme.strings.zh_cn[key].length).toBeGreaterThan(0);
+    }
+  });
+
+  it("maps all 12 chrome variables 1:1 and index.html has zero hardcoded chrome colors or CJK", () => {
+    const html = readFileSync(resolve(process.cwd(), "src/index.html"), "utf-8");
+    for (const mode of ["Light", "Dark"] as const) {
+      const vars = chromeVariables(mode);
+      expect(Object.keys(vars).sort()).toHaveLength(12);
+      const target = mode === "Light" ? uiTheme.chrome.light : uiTheme.chrome.dark;
+      for (const [name, value] of Object.entries(vars)) {
+        expect(name).toMatch(/^--chrome-[a-z_-]+$/);
+        expect(value).toBe(target[name.slice("--chrome-".length).replace(/-/g, "_")]);
+        expect(html).toContain(`var(${name},`);
+      }
+    }
+    expect(chromeVariables("Light")).not.toEqual(chromeVariables("Dark"));
+    expect(html).not.toMatch(/[\u4e00-\u9fff]/);
+    expect(html).not.toMatch(/#[0-9A-Fa-f]{6}/);
+    expect(html).not.toContain("color-scheme: dark");
+    expect(html).toContain("color-scheme: light");
+  });
+
+  it("renders resource-backed strings with dynamic parameters and preserves cached output", () => {
+    const s = uiTheme.strings.zh_cn;
+    expect(tr("readonly_write_rejected", { path: "/tmp/a.cs", reason: "ReadOnly" }))
+      .toBe(s.readonly_write_rejected.replace("{path}", "/tmp/a.cs").replace("{reason}", "ReadOnly"));
+    expect(tr("external_change_detected", { id: 7 })).not.toMatch(/\{/);
+    expect(tr("degrade_banner_hint_format", { hint: tr("highlight_disabled_hint") })).not.toMatch(/\{/);
+    expect(degradeBannerText("too large", "")).toBe(`${s.degrade_banner_prefix}too large`);
+    expect(degradeBannerText("too large", tr("highlight_auto_hint")))
+      .toBe(`${s.degrade_banner_prefix}too large${s.degrade_banner_hint_format.replace("{hint}", s.highlight_auto_hint)}`);
+    expect(renderOutputText()).toBe(s.output_panel_title);
+    const stats: LatencyStats = {
+      count: 3, p50_us: 1000n, p95_us: 2000n, p99_us: 3000n, max_us: 4000n, over_budget_count: 1,
+    };
+    const withStats = formatLatencyOutput(stats, true, 12.3);
+    expect(withStats).toContain(s.latency_cold_start_note);
+    expect(withStats).toContain(s.latency_frontend_note);
+    expect(withStats).toContain(s.core_estimate_label.replace("{core}", "12.3"));
+    expect(withStats).toContain("p50=1.000ms");
+  });
+
+  it("ThemeChanged branch only applies chrome/strings and incremental renderSlice", () => {
+    const main = readFileSync(resolve(process.cwd(), "src/main.ts"), "utf-8");
+    const start = main.indexOf('"ThemeChanged" in event');
+    expect(start).toBeGreaterThan(0);
+    const end = main.indexOf("} else if", start);
+    expect(end).toBeGreaterThan(start);
+    const branch = main.slice(start, end);
+    expect(branch).toContain("applyChrome(themeMode)");
+    expect(branch).toContain("applyStrings()");
+    expect(branch).toContain("renderSlice()");
+    const forbidden = ["refresh" + "Slice", "pollHighlight" + "Spans", "QueryHighlight" + "Spans", "reparse"];
+    for (const token of forbidden) {
+      expect(branch).not.toContain(token);
+    }
+  });
+
+  it("keeps core as the sole theme authority and zero hardcoded chrome/CJK in main.ts", () => {
+    const main = readFileSync(resolve(process.cwd(), "src/main.ts"), "utf-8");
+    const forbidden = ["local" + "Storage", "session" + "Storage", "SHIMOTSUKI_" + "CONFIG_DIR", "readFile" + "Sync"];
+    for (const token of forbidden) {
+      expect(main).not.toContain(token);
+    }
+    expect(main).not.toMatch(/(?<!ui_)theme\.json/);
+    expect(main).not.toMatch(/#[0-9A-Fa-f]{6}/);
+    const codeLines = main.split(/\r?\n/).filter((line) => !line.trimStart().startsWith("//"));
+    expect(codeLines.join("\n")).not.toMatch(/[\u4e00-\u9fff]/);
+    expect(applyChrome).toBeTypeOf("function");
+    expect(applyStrings).toBeTypeOf("function");
   });
 });

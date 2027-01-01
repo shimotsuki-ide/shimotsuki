@@ -1,0 +1,54 @@
+{
+  "chrome": {
+    "light": {
+      "background": "#FAF8F4",
+      "foreground": "#262532",
+      "gutter_background": "#F0EDE6",
+      "gutter_foreground": "#6B6878",
+      "border": "#DCD7CC",
+      "selection": "#D9E4F2",
+      "button_background": "#E7E2F5",
+      "button_foreground": "#3A2E5C",
+      "banner_foreground": "#8A5A00",
+      "notice_foreground": "#A8324A",
+      "preedit_background": "#E8E3F7",
+      "preedit_border": "#6A5AA8"
+    },
+    "dark": {
+      "background": "#171923",
+      "foreground": "#E6E4F0",
+      "gutter_background": "#1F2230",
+      "gutter_foreground": "#8B8EA3",
+      "border": "#353A4D",
+      "selection": "#2C3B5A",
+      "button_background": "#2F3450",
+      "button_foreground": "#DCE3FF",
+      "banner_foreground": "#F2C46B",
+      "notice_foreground": "#FF8FA3",
+      "preedit_background": "#2D2B4A",
+      "preedit_border": "#9C8CF0"
+    }
+  },
+  "strings": {
+    "zh_cn": {
+      "theme_switch_to_dark": "暗色主题",
+      "theme_switch_to_light": "亮色主题",
+      "highlight_disable_button": "关闭高亮",
+      "highlight_enable_button": "开启高亮",
+      "highlight_disabled_hint": "高亮已关闭（纯文本）",
+      "highlight_auto_hint": "高亮已回到自动档：大文件仍为视口范围高亮",
+      "degrade_banner_prefix": "降级模式：",
+      "degrade_banner_hint_format": "（{hint}）",
+      "degrade_reason_suffix": "；高亮已关闭 / 已回到自动档（大文件仍为视口范围高亮）",
+      "readonly_write_rejected": "只读禁止写入：{path}（{reason}）",
+      "external_change_detected": "外部修改已检测 (id={id})",
+      "reload_button": "重新加载",
+      "keep_editing_button": "继续编辑",
+      "output_panel_title": "输出面板：键入后显示 LatencyStatsReport（p50/p95/p99）",
+      "latency_cold_start_note": "（冷启动样本，仅记录）",
+      "latency_frontend_note": "前端仅缓存视口快照；core 空闲估算见下方交叉核对。",
+      "core_estimate_label": "core 空闲估算 {core} MiB",
+      "rope_estimate_label": "rope {rope} MiB"
+    }
+  }
+}
