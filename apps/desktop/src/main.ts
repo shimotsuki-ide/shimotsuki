@@ -14,17 +14,61 @@ import type {
   CoreCommand,
   CoreEvent,
   HighlightSpanWire,
+  LatencyStats,
   ThemeMode,
   ThemePalette,
   ThemeSlot,
   ViewportLine,
   ViewportSlice,
 } from "../../../crates/protocol/bindings/ed01";
+import uiTheme from "../../../resources/ui_theme.json";
 import { FrontendInputBridge } from "./editor_input";
 
 const FULLWIDTH = new Set(["，", "。", "！", "？", "（", "）"]);
 const VISIBLE_LINES = 40;
 const HIGHLIGHT_POLL_INTERVAL_FRAMES = 6;
+
+// Read-only single source of truth (ED-04 sub-1); never copied or persisted here.
+type ThemeModeValue = "Light" | "Dark";
+type ChromePalette = typeof uiTheme.chrome.light;
+type StringKey = keyof typeof uiTheme.strings.zh_cn;
+const chrome: Record<ThemeModeValue, ChromePalette> = {
+  Light: uiTheme.chrome.light,
+  Dark: uiTheme.chrome.dark,
+};
+const strings: Record<StringKey, string> = uiTheme.strings.zh_cn;
+
+/** Looks up an externalized string and fills `{param}` placeholders. */
+export function tr(key: StringKey, params?: Record<string, string | number>): string {
+  const raw = strings[key];
+  if (!params) return raw;
+  return raw.replace(/\{(\w+)\}/g, (match, name: string) =>
+    Object.prototype.hasOwnProperty.call(params, name) ? String(params[name]) : match,
+  );
+}
+
+/** Maps the 12 chrome keys of the requested mode onto CSS custom properties. */
+export function chromeVariables(mode: ThemeMode): Record<string, string> {
+  const palette = chrome[mode];
+  return {
+    "--chrome-background": palette.background,
+    "--chrome-foreground": palette.foreground,
+    "--chrome-gutter-background": palette.gutter_background,
+    "--chrome-gutter-foreground": palette.gutter_foreground,
+    "--chrome-border": palette.border,
+    "--chrome-selection": palette.selection,
+    "--chrome-button-background": palette.button_background,
+    "--chrome-button-foreground": palette.button_foreground,
+    "--chrome-banner-foreground": palette.banner_foreground,
+    "--chrome-notice-foreground": palette.notice_foreground,
+    "--chrome-preedit-background": palette.preedit_background,
+    "--chrome-preedit-border": palette.preedit_border,
+  };
+}
+
+export function degradeBannerText(reason: string, hint: string): string {
+  return `${tr("degrade_banner_prefix")}${reason}${hint ? tr("degrade_banner_hint_format", { hint }) : ""}`;
+}
 
 export type ByteRange = { start_byte: number; end_byte: number };
 export type ColoredSegment = { text: string; slot: ThemeSlot | null; color: string | null };
@@ -133,6 +177,8 @@ let spans: HighlightSpanWire[] = [];
 let themeMode: ThemeMode = "Light";
 let highlightEnabled = true;
 let pollInFlight = false;
+let lastLatency: { stats: LatencyStats; coldStart: boolean } | null = null;
+let lastCoreEstimateMib: number | null = null;
 
 const bridge = new FrontendInputBridge(handleEvents);
 
@@ -149,6 +195,48 @@ function pollHighlightSpans(): void {
     });
 }
 
+/** Writes the 12 chrome variables onto <html>; core's ThemeChanged is the sole caller. */
+export function applyChrome(mode: ThemeMode): void {
+  if (typeof document === "undefined") return;
+  const root = document.documentElement;
+  for (const [name, value] of Object.entries(chromeVariables(mode))) {
+    root.style.setProperty(name, value);
+  }
+  root.style.colorScheme = mode === "Dark" ? "dark" : "light";
+  root.setAttribute("data-theme", mode === "Dark" ? "dark" : "light");
+}
+
+/** Formats a cached LatencyStatsReport using only externalized strings. */
+export function formatLatencyOutput(
+  stats: LatencyStats,
+  coldStart: boolean,
+  coreEstimateMib: number | null,
+): string {
+  const ms = (us: number | bigint) => `${(Number(us) / 1000).toFixed(3)}ms`;
+  let text =
+    `LatencyStats${coldStart ? tr("latency_cold_start_note") : ""} ` +
+    `p50=${ms(stats.p50_us)} p95=${ms(stats.p95_us)} p99=${ms(stats.p99_us)} ` +
+    `max=${ms(stats.max_us)} count=${stats.count} over_budget=${stats.over_budget_count}\n` +
+    tr("latency_frontend_note");
+  if (coreEstimateMib !== null) {
+    text += `\n${tr("core_estimate_label", { core: coreEstimateMib.toFixed(1) })}`;
+  }
+  return text;
+}
+
+/** Assembles the output panel from the cached report and resource strings. */
+export function renderOutputText(): string {
+  if (lastLatency === null) return tr("output_panel_title");
+  return formatLatencyOutput(lastLatency.stats, lastLatency.coldStart, lastCoreEstimateMib);
+}
+
+/** Refreshes DOM-only strings (toolbar + output panel); sends zero commands. */
+export function applyStrings(): void {
+  if (typeof document === "undefined") return;
+  updateToolbar();
+  if (outputEl) outputEl.textContent = renderOutputText();
+}
+
 function handleEvents(events: CoreEvent[]): void {
   let needsRefresh = false;
   for (const event of events) {
@@ -159,41 +247,42 @@ function handleEvents(events: CoreEvent[]): void {
     } else if ("ThemeChanged" in event) {
       palette = event.ThemeChanged.palette;
       themeMode = event.ThemeChanged.theme;
-      updateToolbar();
-      renderSlice(); // incremental recolor with cached spans, no reparse / no re-poll
+      applyChrome(themeMode);
+      applyStrings();
+      renderSlice(); // incremental recolor with cached spans; no extra commands
     } else if ("LargeFileModeChanged" in event) {
       const reason = event.LargeFileModeChanged.reason;
       let hint = "";
       if (reason.includes("highlight user override: disabled") || !highlightEnabled) {
-        hint = "高亮已关闭（纯文本）";
+        hint = tr("highlight_disabled_hint");
       } else if (reason.includes("highlight user override")) {
-        hint = "高亮已回到自动档：大文件仍为视口范围高亮";
+        hint = tr("highlight_auto_hint");
       }
-      bannerEl.textContent = `降级模式：${reason}${hint ? `（${hint}）` : ""}`;
+      bannerEl.textContent = degradeBannerText(reason, hint);
       needsRefresh = true;
     } else if ("LatencyStatsReport" in event) {
       const { stats, cold_start } = event.LatencyStatsReport;
-      const ms = (us: number) => `${(us / 1000).toFixed(3)}ms`;
-      outputEl.textContent =
-        `LatencyStats${cold_start ? "（冷启动样本，仅记录）" : ""} ` +
-        `p50=${ms(stats.p50_us)} p95=${ms(stats.p95_us)} p99=${ms(stats.p99_us)} ` +
-        `max=${ms(stats.max_us)} count=${stats.count} over_budget=${stats.over_budget_count}\n` +
-        `前端仅缓存视口快照；core 空闲估算见下方交叉核对。`;
+      lastLatency = { stats, coldStart: cold_start };
+      lastCoreEstimateMib = null;
+      outputEl.textContent = renderOutputText();
       bridge.memoryBudgetReport().then((mem) => {
-        outputEl.textContent +=
-          `\ncore 空闲估算 ${(mem.total_core_estimate_bytes / 1048576).toFixed(1)} MiB`;
+        lastCoreEstimateMib = mem.total_core_estimate_bytes / 1048576;
+        outputEl.textContent = renderOutputText();
       });
     } else if ("ReadOnlyWriteRejected" in event) {
-      noticeEl.textContent = `只读禁止写入：${event.ReadOnlyWriteRejected.path}（${event.ReadOnlyWriteRejected.reason}）`;
+      noticeEl.textContent = tr("readonly_write_rejected", {
+        path: event.ReadOnlyWriteRejected.path,
+        reason: event.ReadOnlyWriteRejected.reason,
+      });
     } else if ("ExternalChangeDetected" in event) {
       // u64 wire number despite bigint declaration (appendix ruling).
       pendingDetection = Number(event.ExternalChangeDetected.detection_id);
-      noticeEl.textContent = `外部修改已检测 (id=${pendingDetection})`;
+      noticeEl.textContent = tr("external_change_detected", { id: pendingDetection });
       const reload = document.createElement("button");
-      reload.textContent = "重新加载";
+      reload.textContent = tr("reload_button");
       reload.onclick = () => resolve("Reload");
       const keep = document.createElement("button");
-      keep.textContent = "继续编辑";
+      keep.textContent = tr("keep_editing_button");
       keep.onclick = () => resolve("KeepEditing");
       noticeEl.appendChild(reload);
       noticeEl.appendChild(keep);
@@ -247,8 +336,12 @@ function showPreedit(): void {
 }
 
 function updateToolbar(): void {
-  themeButton.textContent = themeMode === "Light" ? "暗色主题" : "亮色主题";
-  highlightButton.textContent = highlightEnabled ? "关闭高亮" : "开启高亮";
+  themeButton.textContent = tr(
+    themeMode === "Light" ? "theme_switch_to_dark" : "theme_switch_to_light",
+  );
+  highlightButton.textContent = tr(
+    highlightEnabled ? "highlight_disable_button" : "highlight_enable_button",
+  );
 }
 
 async function refreshSlice(): Promise<void> {
@@ -293,11 +386,10 @@ function renderSlice(): void {
   }
 }
 
-/** Dynamically creates the top toolbar (index.html stays untouched). */
+/** Dynamically creates the top toolbar (styling lives in index.html CSS variables). */
 function bootstrapToolbar(): void {
   const toolbar = document.createElement("div");
   toolbar.id = "toolbar";
-  toolbar.style.cssText = "display:flex;gap:8px;padding:6px 10px;font:13px sans-serif;";
 
   themeButton = document.createElement("button");
   themeButton.onclick = () => {
@@ -329,6 +421,7 @@ function bootstrap(): void {
   noticeEl = document.getElementById("notice") as HTMLDivElement;
   outputEl = document.getElementById("output") as HTMLDivElement;
   bootstrapToolbar();
+  applyStrings();
 
   bridge.attach().then(() => refreshSlice());
 

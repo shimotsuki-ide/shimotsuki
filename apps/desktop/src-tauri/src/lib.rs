@@ -13,6 +13,10 @@ use tauri::Emitter;
 
 pub struct AppState {
     document: Mutex<Document>,
+    /// Startup events from `Document::open_file` held until the first
+    /// `execute_command` (WebView has attached by then), so the persisted
+    /// `ThemeChanged` is never lost to a too-early `handle.emit`.
+    startup_events: Mutex<Vec<CoreEvent>>,
 }
 
 impl AppState {
@@ -50,7 +54,17 @@ fn execute_command(
     state: tauri::State<'_, AppState>,
     command: CoreCommand,
 ) -> Result<Vec<CoreEvent>, String> {
-    state.with_document(|doc| doc.execute(command))
+    // take_once: startup events go ahead of this command's events and are
+    // never pushed into `tx`, so they cannot be emitted twice.
+    let mut events = {
+        let mut startup = state
+            .startup_events
+            .lock()
+            .map_err(|_| "startup events mutex poisoned".to_string())?;
+        std::mem::take(&mut *startup)
+    };
+    events.extend(state.with_document(|doc| doc.execute(command))?);
+    Ok(events)
 }
 
 /// Double-clock step 1 (must precede `execute_command` for the same input).
@@ -122,9 +136,9 @@ fn _protocol_touch(_: Option<(LargeFileMode, LargeFilePolicy, ReadOnlyReason)>) 
 
 pub fn run() {
     let (tx, rx) = mpsc::channel::<CoreEvent>();
-    let document = match std::env::args().nth(1) {
-        Some(path) => match Document::open_file(&path) {
-            Ok((doc, _)) => doc,
+    let (document, startup_events) = match std::env::args().nth(1) {
+        Some(path) => match open_document(&path) {
+            Ok((doc, events)) => (doc, events),
             Err(err) => {
                 eprintln!("failed to open '{path}': {err}; starting with scratch document");
                 scratch_document()
@@ -138,6 +152,7 @@ pub fn run() {
     tauri::Builder::default()
         .manage(AppState {
             document: Mutex::new(document),
+            startup_events: Mutex::new(startup_events),
         })
         .setup(|app| {
             let handle = app.handle().clone();
@@ -164,10 +179,9 @@ pub fn run() {
         .expect("error while running tauri application");
 }
 
-fn scratch_document() -> Document {
+fn scratch_document() -> (Document, Vec<CoreEvent>) {
     let fallback = std::env::temp_dir().join("shimotsuki-spike-untitled.cs");
     std::fs::write(&fallback, "class Spike {\r\n    // 你好，世界！\r\n}\r\n")
         .expect("write fallback fixture");
-    let (doc, _) = Document::open_file(&fallback).expect("open scratch document");
-    doc
+    Document::open_file(&fallback).expect("open scratch document")
 }

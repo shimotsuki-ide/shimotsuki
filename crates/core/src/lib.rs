@@ -4,10 +4,13 @@
 //! frontends only display text and forward input.
 
 pub mod buffer;
+pub mod config;
 pub mod edit;
 pub mod highlight;
 pub mod io;
 pub mod perf;
+
+pub use config::theme::{load_theme_mode, save_theme_mode, ThemeConfig};
 
 pub use buffer::{
     open_file, Document, HighlightMemoryReport, LineEnding, LineEndingMap, TextBuffer, TextEdit,

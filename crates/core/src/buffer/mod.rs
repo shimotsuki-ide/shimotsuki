@@ -16,6 +16,7 @@ use crate::edit::{
     FindReplaceEngine, FindResult, FoldingController, IndentEngine, LargeFileMode, LargeFilePolicy,
     MergeKey, MemoryBudgetReport, ViewportSlice,
 };
+use crate::config::theme::{load_theme_mode, save_theme_mode, ThemeConfigError};
 use crate::io::atomic_write::{ensure_writable, write_atomic};
 use crate::io::external_change::{ExternalChangeChoice, ExternalChangeDetector, FileFingerprint};
 use crate::io::{io_error_code, CoreCommand, CoreEvent, FileIoError, IoErrorCode, IoStage, ReadOnlyReason};
@@ -104,6 +105,15 @@ pub struct Document {
 impl Document {
     /// Read from disk, build the buffer, detect read-only state and start watching.
     pub fn open_file(path: impl Into<PathBuf>) -> Result<(Self, Vec<CoreEvent>), FileIoError> {
+        Self::open_file_with_theme(path, load_theme_mode())
+    }
+
+    /// Same construction path as [`Self::open_file`], with an injected startup
+    /// theme mode (used by `#[cfg(test)]` helpers).
+    fn open_file_with_theme(
+        path: impl Into<PathBuf>,
+        theme_mode: ThemeMode,
+    ) -> Result<(Self, Vec<CoreEvent>), FileIoError> {
         let path = path.into();
         let metadata = fs::metadata(&path).map_err(|err| {
             FileIoError::from_io(
@@ -149,10 +159,10 @@ impl Document {
             is_readonly: buffer.is_readonly(),
             dominant_line_ending: buffer.line_ending_map().dominant(),
         });
-        let palettes = ThemePalettes::placeholder_set();
+        let palettes = ThemePalettes::builtin_set();
         events.push(CoreEvent::ThemeChanged {
-            theme: ThemeMode::Light,
-            palette: palettes.for_mode(ThemeMode::Light),
+            theme: theme_mode,
+            palette: palettes.for_mode(theme_mode),
         });
         let policy = LargeFilePolicy::default();
         if policy.mode(bytes.len()) == LargeFileMode::Degraded {
@@ -214,11 +224,19 @@ impl Document {
                 write_lock: Mutex::new(()),
                 event_tx: None,
                 highlighter,
-                theme_mode: ThemeMode::Light,
+                theme_mode,
                 palettes,
             },
             events,
         ))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn open_file_with_initial_theme(
+        path: impl Into<PathBuf>,
+        theme: ThemeMode,
+    ) -> Result<(Self, Vec<CoreEvent>), FileIoError> {
+        Self::open_file_with_theme(path, theme)
     }
 
     /// Attach an optional event channel so error-path events also reach frontends.
@@ -265,6 +283,39 @@ impl Document {
         }
     }
 
+    /// Map a theme persistence failure onto the frozen `FileIoError` vocabulary
+    /// (stage `Write`), so frontends observe `CoreEvent::IoError` without any
+    /// protocol change. Sharing-violation errors mapping to `FileLocked` would
+    /// otherwise produce `ReadOnlyWriteRejected` instead of `IoError`.
+    fn theme_config_error_to_file_io(err: ThemeConfigError) -> FileIoError {
+        let path = if err.path().as_os_str().is_empty() {
+            crate::config::theme::config_path().unwrap_or_default()
+        } else {
+            err.path().to_path_buf()
+        };
+        match err {
+            ThemeConfigError::Io { source, .. } => {
+                let code = match io_error_code(&source) {
+                    IoErrorCode::FileLocked => IoErrorCode::Io,
+                    other => other,
+                };
+                FileIoError::from_io(
+                    path,
+                    IoStage::Write,
+                    code,
+                    "failed to persist theme preference",
+                    source,
+                )
+            }
+            other => FileIoError::new(
+                path,
+                IoStage::Write,
+                IoErrorCode::PermissionDenied,
+                format!("failed to persist theme preference: {other}"),
+            ),
+        }
+    }
+
     pub fn buffer(&self) -> &TextBuffer {
         &self.buffer
     }
@@ -287,7 +338,8 @@ impl Document {
         self.policy
     }
 
-    /// The active theme mode (initially `Light`).
+    /// The active theme mode (initialized from the persisted theme preference,
+    /// falling back to `Light`).
     pub fn theme_mode(&self) -> ThemeMode {
         self.theme_mode
     }
@@ -1353,6 +1405,11 @@ impl Document {
                 }]))
             }
             CoreCommand::SetTheme { theme } => {
+                // Fail closed: persist first, only then switch the live mode and
+                // emit ThemeChanged. Failures are observable via IoError.
+                if let Err(err) = save_theme_mode(theme) {
+                    return Err(self.finish_err(Self::theme_config_error_to_file_io(err), Vec::new()));
+                }
                 self.theme_mode = theme;
                 Ok(self.finish_ok(vec![CoreEvent::ThemeChanged {
                     theme,
@@ -1618,15 +1675,21 @@ mod tests {
         let original = b"\xEF\xBB\xBFline1\r\nline2\nline3\r\nline4";
         fs::write(&path, original).unwrap();
 
-        let (mut doc, events) = Document::open_file(&path).unwrap();
-        assert!(matches!(
-            &events[..],
+        let config_dir = TestDir::new("doc-theme-config-light");
+        let (mut doc, events) = crate::config::theme::with_config_dir_override(
+            config_dir.path.as_path(),
+            || Document::open_file(&path).unwrap(),
+        );
+        let expected_theme = doc.theme_mode();
+        assert_eq!(expected_theme, ThemeMode::Light);
+        match &events[..] {
             [CoreEvent::FileLoaded {
                 has_bom: true,
                 is_readonly: false,
                 ..
-            }, CoreEvent::ThemeChanged { theme: ThemeMode::Light, .. }]
-        ));
+            }, CoreEvent::ThemeChanged { theme, .. }] => assert_eq!(*theme, expected_theme),
+            _ => panic!("unexpected startup events: {events:?}"),
+        }
         assert!(doc.buffer().has_bom());
         assert_eq!(doc.buffer().len_bytes(), "line1\r\nline2\nline3\r\nline4".len());
 
@@ -2079,5 +2142,95 @@ mod assist_tests {
             doc.buffer().len_lines(),
             doc.folding().ranges().len()
         );
+    }
+
+    #[test]
+    fn document_startup_injected_dark_propagates_to_event_and_field() {
+        let dir = TestDir::new("doc-theme-startup");
+        let path = dir.file("sample.cs");
+        fs::write(&path, "class C {}\n").unwrap();
+        let (doc, events) = Document::open_file_with_initial_theme(&path, ThemeMode::Dark).unwrap();
+        assert_eq!(doc.theme_mode(), ThemeMode::Dark);
+        assert!(matches!(
+            events
+                .iter()
+                .find(|e| matches!(e, CoreEvent::ThemeChanged { .. })),
+            Some(CoreEvent::ThemeChanged {
+                theme: ThemeMode::Dark,
+                ..
+            })
+        ));
+    }
+
+    #[test]
+    fn set_theme_persists_and_fails_closed() {
+        use crate::config::theme::{
+            load_theme_mode_from, with_config_dir_override, with_injected_failure, CONFIG_FILE_NAME,
+        };
+        let dir = TestDir::new("doc-set-theme");
+        let source = dir.file("sample.cs");
+        let config_dir = dir.file("config");
+        fs::create_dir_all(&config_dir).unwrap();
+        fs::write(&source, "class C {}\n").unwrap();
+        let original = fs::read(&source).unwrap();
+
+        with_config_dir_override(config_dir.as_path(), || {
+            let (tx, rx) = mpsc::channel();
+            let (mut doc, _) = Document::open_file(&source).unwrap();
+            doc.set_event_sender(tx);
+            assert_eq!(doc.theme_mode(), load_theme_mode_from(config_dir.as_path()));
+
+            let events = doc
+                .execute(CoreCommand::SetTheme {
+                    theme: ThemeMode::Dark,
+                })
+                .unwrap();
+            assert_eq!(doc.theme_mode(), ThemeMode::Dark);
+            assert!(events.iter().any(|e| matches!(
+                e,
+                CoreEvent::ThemeChanged {
+                    theme: ThemeMode::Dark,
+                    ..
+                }
+            )));
+            assert_eq!(load_theme_mode_from(config_dir.as_path()), ThemeMode::Dark);
+            let config_file = config_dir.join(CONFIG_FILE_NAME);
+            assert_eq!(
+                fs::read(&config_file).unwrap(),
+                b"{\"theme\":\"Dark\",\"version\":1}\n"
+            );
+
+            let before = fs::read(&config_file).unwrap();
+            let _success_events: Vec<CoreEvent> = rx.try_iter().collect();
+            with_injected_failure(Some("write"), || {
+                let err = doc
+                    .execute(CoreCommand::SetTheme {
+                        theme: ThemeMode::Light,
+                    })
+                    .unwrap_err();
+                assert_eq!(err.stage(), IoStage::Write);
+                assert!(matches!(
+                    err.events(),
+                    [CoreEvent::IoError {
+                        stage: IoStage::Write,
+                        ..
+                    }]
+                ));
+            });
+            assert_eq!(doc.theme_mode(), ThemeMode::Dark);
+            assert_eq!(fs::read(&config_file).unwrap(), before);
+            let queued: Vec<CoreEvent> = rx.try_iter().collect();
+            assert!(!queued
+                .iter()
+                .any(|e| matches!(e, CoreEvent::ThemeChanged { .. })));
+            assert!(queued.iter().any(|e| matches!(
+                e,
+                CoreEvent::IoError {
+                    stage: IoStage::Write,
+                    ..
+                }
+            )));
+            assert_eq!(fs::read(&source).unwrap(), original);
+        });
     }
 }
