@@ -1,5 +1,5 @@
 ﻿{
-    "generated_at":  "2027-01-01T13:10:58.5656293+08:00",
+    "generated_at":  "2027-01-01T16:57:16.5864605+08:00",
     "machine":  {
                     "machine_id":  "desktop-5v58h7j",
                     "os":  "Microsoft Windows 10 企业版",
@@ -14,7 +14,7 @@
                 },
     "cargo_profile":  "release",
     "fixture":  {
-                    "path":  "C:\\Users\\15807\\AppData\\Local\\Temp\\shimotsuki-nav01-36244-ws",
+                    "path":  "C:\\Users\\15807\\AppData\\Local\\Temp\\shimotsuki-nav01-19868-ws",
                     "files":  10000,
                     "symbols":  10000,
                     "truncated_files":  false,
@@ -30,10 +30,10 @@
     "gate_enforced":  false,
     "stats":  {
                   "count":  200,
-                  "p50_us":  6951,
-                  "p95_us":  8281,
-                  "p99_us":  9382,
-                  "max_us":  9774,
+                  "p50_us":  7195,
+                  "p95_us":  8892,
+                  "p99_us":  10166,
+                  "max_us":  11419,
                   "over_budget_count":  0
               },
     "reference_machine_note":  "The reference machine is not locked; this data is exploratory and does not constitute a gate conclusion. AC-5 sets no blocking gate (gate_enforced=false)."
