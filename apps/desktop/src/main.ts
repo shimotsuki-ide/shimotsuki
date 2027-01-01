@@ -23,6 +23,8 @@ import type {
 } from "../../../crates/protocol/bindings/ed01";
 import uiTheme from "../../../resources/ui_theme.json";
 import { FrontendInputBridge } from "./editor_input";
+import { DirtyTracker, mountSearchPopup } from "./search_everywhere";
+import type { FlatResult, SearchPopupController } from "./search_everywhere";
 
 const FULLWIDTH = new Set(["，", "。", "！", "？", "（", "）"]);
 const VISIBLE_LINES = 40;
@@ -182,6 +184,11 @@ let lastCoreEstimateMib: number | null = null;
 
 const bridge = new FrontendInputBridge(handleEvents);
 
+// nav-01 sub-3: revision-fingerprint dirty tracking (S0 gate, DD-1) plus the
+// Search Everywhere popup controller handle (mounted in bootstrap).
+const dirtyTracker = new DirtyTracker();
+let searchPopup: SearchPopupController | null = null;
+
 /** Pull-based viewport span query (sub-3 risk 17 D1: no push-model delta in degraded tier). */
 function pollHighlightSpans(): void {
   if (pollInFlight) return;
@@ -307,11 +314,21 @@ function handleEvents(events: CoreEvent[]): void {
     } else if ("FoldingChanged" in event) {
       foldedLines = new Map(event.FoldingChanged.ranges.map((r) => [r.start_line, r.collapsed]));
       needsRefresh = true;
+    } else if ("FileSaved" in event) {
+      dirtyTracker.onFileSaved(); // save anchor for the S0 dirty gate (DD-1)
+    } else if ("SearchEverywhereResults" in event) {
+      searchPopup?.onResults(event.SearchEverywhereResults);
     } else if (
       "TextChanged" in event ||
       "FileLoaded" in event ||
       "ViewportSliceReady" in event
     ) {
+      // DirtyTracker feeding: every content mutation bumps revision (incl.
+      // undo/redo/IME phases); FileLoaded resets the clean baseline.
+      if ("TextChanged" in event) {
+        dirtyTracker.onTextChanged(Number(event.TextChanged.revision));
+      }
+      if ("FileLoaded" in event) dirtyTracker.onFileLoaded();
       needsRefresh = true;
     }
   }
@@ -413,6 +430,42 @@ function bootstrapToolbar(): void {
   document.body.insertBefore(toolbar, document.body.firstChild);
 }
 
+/**
+ * nav-01 DD-3: opens one search result through the S0 dirty gate (DD-1).
+ * A dirty document is saved first via the exact Ctrl+S path (host `save_file`
+ * with its strong pre-save verification); a failed save aborts the open — the
+ * popup stays up and the notice bar shows the reason on the existing
+ * `readonly_write_rejected` key. Nothing is ever silently dropped. Symbol
+ * hits then locate via SetSelection (symbol start byte) + SetViewport
+ * (symbol line at viewport top), each awaited after OpenFile completes.
+ */
+async function openSearchResult(entry: FlatResult): Promise<boolean> {
+  if (dirtyTracker.isDirty()) {
+    try {
+      await bridge.saveFile();
+    } catch (err) {
+      noticeEl.textContent = tr("readonly_write_rejected", {
+        path: entry.hit.absolute_path,
+        reason: String(err),
+      });
+      return false; // abort the open; popup stays; edits preserved (S0)
+    }
+  }
+  // update_root=false: opening a result must never shrink the workspace
+  // root to the hit file's parent (DD-2 root-shrink trap).
+  await bridge.openFile(entry.hit.absolute_path, false);
+  if (entry.kind === "symbol") {
+    const hit = entry.hit;
+    await bridge.executeCommand({
+      SetSelection: { ranges: [{ start: hit.start_byte, end: hit.start_byte }] },
+    });
+    await bridge.executeCommand({
+      SetViewport: { first_visible_line: hit.start_line, visible_lines: VISIBLE_LINES },
+    });
+  }
+  return true;
+}
+
 function bootstrap(): void {
   gutterEl = document.getElementById("gutter") as HTMLDivElement;
   editorEl = document.getElementById("editor") as HTMLDivElement;
@@ -424,6 +477,15 @@ function bootstrap(): void {
   applyStrings();
 
   bridge.attach().then(() => refreshSlice());
+
+  // nav-01 sub-3: Search Everywhere popup (double-Shift entry, DD-4). The
+  // popup owns its document-level key handling; focus lives in its input
+  // while open, so the editor keydown listener below never conflicts.
+  searchPopup = mountSearchPopup(bridge, {
+    openResult: openSearchResult,
+    isComposing: () => composition !== null,
+    onClosed: () => editorEl.focus(),
+  });
 
   // —— input mapping (design.md 统一输入映射表) ——
 

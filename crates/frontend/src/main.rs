@@ -10,13 +10,15 @@
 #[cfg(test)]
 mod bridge_tests;
 mod editor_input;
+mod search_everywhere;
 
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::path::PathBuf;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use eframe::egui;
 use shimotsuki_core::{
-    CoreEvent, CoreCommand, Document, ExternalChangeChoice, HighlightSpanWire, InputOrigin,
-    LatencyStats, ThemeMode, ThemePalette, ThemeSlot, ViewportLine,
+    CoreEvent, CoreCommand, Document, ExternalChangeChoice, FileIoError, HighlightSpanWire,
+    InputOrigin, LatencyStats, ThemeMode, ThemePalette, ThemeSlot, ViewportLine,
 };
 
 use editor_input::FrontendInputBridge;
@@ -236,9 +238,9 @@ fn parse_ui_theme(input: &str) -> Result<UiThemeResources, String> {
     let zh_cn = strings["zh_cn"]
         .as_object()
         .ok_or("strings.zh_cn must be an object")?;
-    if zh_cn.len() != 18 {
+    if zh_cn.len() != 24 {
         return Err(format!(
-            "strings.zh_cn must have exactly 18 keys, got {}",
+            "strings.zh_cn must have exactly 24 keys, got {}",
             zh_cn.len()
         ));
     }
@@ -450,14 +452,33 @@ struct EditorApp {
     highlight_enabled: bool,
     resources: UiThemeResources,
     applied_chrome: Option<ThemeMode>,
+    /// Search Everywhere popup display state (NAV-01; module search_everywhere).
+    search_popup: search_everywhere::SearchPopupState,
+    /// Workspace root recorded exactly once at startup (DD-2); popup jumps
+    /// never touch it, so opening a subdirectory file cannot shrink the root.
+    workspace_root: Option<PathBuf>,
+    /// Async core event channel receiver (DD-7): drained every frame; only
+    /// `SearchEverywhereResults` is consumed here.
+    event_rx: std::sync::mpsc::Receiver<CoreEvent>,
+    /// Previous frame `modifiers.shift` for the double-Shift edge detection.
+    prev_shift: bool,
+    /// Time of the last `false -> true` Shift edge (DD-4 window base).
+    last_shift_press: Option<Instant>,
 }
 
 impl EditorApp {
-    fn new(doc: Document) -> Self {
+    fn new(doc: Document, workspace_root: Option<PathBuf>) -> Self {
         let theme_mode = doc.theme_mode();
         let palette = doc.active_palette();
+        // DD-7: mount the mpsc event channel on the core document so the
+        // background search thread can deliver results. `CoreCommand::OpenFile`
+        // replaces the document in-place and inherits the channel, so it
+        // survives every popup jump.
+        let (event_tx, event_rx) = std::sync::mpsc::channel();
+        let mut bridge = FrontendInputBridge::new(doc);
+        bridge.document().set_event_sender(event_tx);
         Self {
-            bridge: FrontendInputBridge::new(doc),
+            bridge,
             composition: None,
             pending_seq: None,
             stats: None,
@@ -471,7 +492,102 @@ impl EditorApp {
             highlight_enabled: true,
             resources: UiThemeResources::embedded(),
             applied_chrome: None,
+            search_popup: search_everywhere::SearchPopupState::default(),
+            workspace_root,
+            event_rx,
+            prev_shift: false,
+            last_shift_press: None,
         }
+    }
+
+    /// Every failure branch of the open sequence must surface explicitly
+    /// (S0 / sub-3 main.ts:456 MUST-FIX lesson): apply the error-path events
+    /// through the existing notice arms (ReadOnlyWriteRejected /
+    /// ExternalChangeDetected), then **unconditionally** fall back to a plain
+    /// notice with the error text — same pattern as the other Err branches
+    /// above. The notice must not be gated on `events.is_empty()`: an
+    /// io-class save failure (disk full / write-permission denied) surfaces
+    /// as `CoreEvent::IoError`, which has no dedicated arm, so the plain
+    /// notice is the last visible defense line and must always be set.
+    fn surface_error(&mut self, ctx: &egui::Context, err: &FileIoError) {
+        let events = err.events();
+        self.apply_events(ctx, events);
+        self.notice = Some((err.to_string(), None));
+    }
+
+    /// Open the currently selected popup row (DD-3).
+    fn open_selected_result(&mut self, ctx: &egui::Context) {
+        let rows = search_everywhere::flatten(
+            &self.search_popup.results_files,
+            &self.search_popup.results_symbols,
+        );
+        if let Some(row) = rows.get(self.search_popup.selected) {
+            self.open_result_row(ctx, row);
+        }
+    }
+
+    /// Open one result (DD-3, MUST-FIX same-type rule): dirty gate (S0) →
+    /// `CoreCommand::OpenFile` protocol path → for symbol rows
+    /// `SetSelection(start_byte..start_byte)` + `SetViewport` in order, each
+    /// step checked; every Err branch aborts, keeps the popup open and
+    /// surfaces the reason via `surface_error` — no silent error swallowing.
+    fn open_result_row(&mut self, ctx: &egui::Context, row: &search_everywhere::SearchRow) {
+        // S0 dirty gate (DD-1): never silently drop unsaved edits — save first
+        // (same core path as the strong validation: read-only / external
+        // change rejections surface here).
+        if self.search_popup.dirty.is_dirty() {
+            match self.bridge.execute(CoreCommand::SaveFile) {
+                Ok(evs) => self.apply_events(ctx, &evs),
+                Err(err) => {
+                    // Abort the open; popup stays; reason is visible (S0).
+                    self.surface_error(ctx, &err);
+                    return;
+                }
+            }
+        }
+        let path = match row {
+            search_everywhere::SearchRow::File(hit) => hit.absolute_path.clone(),
+            search_everywhere::SearchRow::Symbol(hit) => hit.absolute_path.clone(),
+        };
+        // Protocol open path (DD-3): core replaces the document in-place and
+        // inherits theme / search cache / event channel state; the startup
+        // `Document::open_file` constructor path is startup-only.
+        match self.bridge.execute(CoreCommand::OpenFile { path }) {
+            Ok(evs) => self.apply_events(ctx, &evs),
+            Err(err) => {
+                self.surface_error(ctx, &err);
+                return;
+            }
+        }
+        if let search_everywhere::SearchRow::Symbol(hit) = row {
+            // Cursor to the symbol start byte (empty range), then scroll the
+            // symbol line to the viewport top; 0-based start_line goes to
+            // SetViewport as-is (DD-3 frozen contract). The single-element
+            // `Vec<Range>` is the frozen wire shape (core carries the same
+            // baseline clippy note), so the lint is silenced here only.
+            #[allow(clippy::single_range_in_vec_init)]
+            match self.bridge.execute(CoreCommand::SetSelection {
+                ranges: vec![hit.start_byte..hit.start_byte],
+            }) {
+                Ok(evs) => self.apply_events(ctx, &evs),
+                Err(err) => {
+                    self.surface_error(ctx, &err);
+                    return;
+                }
+            }
+            match self.bridge.execute(CoreCommand::SetViewport {
+                first_visible_line: hit.start_line,
+                visible_lines: VISIBLE_LINES,
+            }) {
+                Ok(evs) => self.apply_events(ctx, &evs),
+                Err(err) => {
+                    self.surface_error(ctx, &err);
+                    return;
+                }
+            }
+        }
+        // Success: close the popup; the next open starts fresh (DD-3).
+        self.search_popup.reset();
     }
 
     fn apply_events(&mut self, ctx: &egui::Context, events: &[CoreEvent]) {
@@ -520,12 +636,81 @@ impl EditorApp {
                         Some(*detection_id),
                     ));
                 }
+                // —— NAV-01: Search Everywhere popup (DD-1 dirty feed) ——
+                CoreEvent::FileLoaded { .. } => {
+                    // Clean-baseline reset: covers both startup and popup
+                    // jumps (OpenFile re-emits FileLoaded).
+                    self.search_popup.dirty.on_file_loaded();
+                }
+                CoreEvent::TextChanged { revision, .. } => {
+                    self.search_popup.dirty.on_text_changed(*revision);
+                }
+                CoreEvent::FileSaved { .. } => {
+                    self.search_popup.dirty.on_file_saved();
+                }
+                // Async search results (via the event channel drain): closed
+                // popup and stale query echoes are dropped whole (DD-5).
+                CoreEvent::SearchEverywhereResults {
+                    query,
+                    files,
+                    symbols,
+                    truncated: _,
+                }
+                    if self.search_popup.open
+                        && !search_everywhere::is_stale_response(
+                            &self.search_popup.query,
+                            query,
+                        ) =>
+                {
+                    self.search_popup.results_files = files.clone();
+                    self.search_popup.results_symbols = symbols.clone();
+                    self.search_popup.selected = 0;
+                }
                 _ => {}
             }
         }
     }
 
     fn process_input(&mut self, ctx: &egui::Context) {
+        // Search Everywhere popup guard (DD-4): while the popup is open the
+        // editor Text/IME transaction path is fully isolated — the popup's
+        // TextEdit consumes the raw events itself (IME included), so nothing
+        // here may reach `bridge.type_text` / the IME phases — and the popup
+        // owns ArrowUp/ArrowDown/Enter/Escape instead of the editor mappings.
+        if self.search_popup.open {
+            let events: Vec<egui::Event> = ctx.input(|i| i.events.clone());
+            for event in events {
+                match event {
+                    // Query typing (incl. IME) belongs to the popup TextEdit.
+                    egui::Event::Text(_) | egui::Event::Ime(_) => {}
+                    egui::Event::Key { key, pressed, .. } if pressed => match key {
+                        egui::Key::ArrowUp => {
+                            let total = self.search_popup.total_rows();
+                            self.search_popup.selected = search_everywhere::move_selection(
+                                self.search_popup.selected,
+                                total,
+                                -1,
+                            );
+                        }
+                        egui::Key::ArrowDown => {
+                            let total = self.search_popup.total_rows();
+                            self.search_popup.selected = search_everywhere::move_selection(
+                                self.search_popup.selected,
+                                total,
+                                1,
+                            );
+                        }
+                        egui::Key::Enter => self.open_selected_result(ctx),
+                        // Close with a full query-state clear; the editor's
+                        // escape_cursors / IME-cancel branches must NOT run.
+                        egui::Key::Escape => self.search_popup.reset(),
+                        _ => {}
+                    },
+                    _ => {}
+                }
+            }
+            return;
+        }
         let events: Vec<egui::Event> =
             ctx.input(|i| i.events.clone());
         for event in events {
@@ -844,6 +1029,12 @@ impl EditorApp {
                 self.resources.tr("rope_estimate_label", &[("rope", &rope_mib)])
             ));
         });
+
+        // Search Everywhere popup overlay (NAV-01): draw-only here; a clicked
+        // row routes back through the same open command sequence as Enter.
+        if let Some(row) = search_everywhere::draw_search_popup(self, ctx) {
+            self.open_result_row(ctx, &row);
+        }
     }
 }
 
@@ -853,6 +1044,50 @@ impl eframe::App for EditorApp {
             apply_chrome(ctx, self.theme_mode, &self.resources);
             self.applied_chrome = Some(self.theme_mode);
         }
+
+        // Double-Shift entry (DD-4): Shift produces no egui key event, so the
+        // frame-to-frame `modifiers.shift` boolean edge (false -> true) is the
+        // only observable signal; the per-frame request_repaint() below keeps
+        // edges from being lost.
+        let now = Instant::now();
+        let shift = ctx.input(|i| i.modifiers.shift);
+        if shift && !self.prev_shift {
+            let (toggle, last) = search_everywhere::register_shift_press(
+                self.last_shift_press,
+                now,
+                Duration::from_millis(search_everywhere::DOUBLE_SHIFT_WINDOW_MS),
+            );
+            self.last_shift_press = last;
+            if toggle {
+                // Opening snapshots the workspace root (DD-2 anti-shrink).
+                self.search_popup.toggle(self.workspace_root.clone());
+            }
+        }
+        self.prev_shift = shift;
+
+        // Debounced query dispatch (DD-2/DD-4): one SearchEverywhere at most
+        // 100ms after the last keystroke; all commands go through the bridge.
+        if let Some(query) = self.search_popup.take_due_query(now) {
+            if let Err(err) = self.bridge.execute(CoreCommand::SearchEverywhere {
+                query,
+                limit: search_everywhere::LIMIT,
+                root: self.search_popup.workspace_root.clone(),
+            }) {
+                // Not silent: surface the failure via the notice path (S0).
+                self.surface_error(ctx, &err);
+            }
+        }
+
+        // Async result drain (DD-7): `SearchEverywhereResults` is the ONLY
+        // event consumed from the channel — every other event was already
+        // applied synchronously via the execute return values (finish_ok
+        // delivers events on both paths; a full apply here would double-post).
+        while let Ok(event) = self.event_rx.try_recv() {
+            if let CoreEvent::SearchEverywhereResults { .. } = event {
+                self.apply_events(ctx, std::slice::from_ref(&event));
+            }
+        }
+
         self.process_input(ctx);
         self.render_ui(ctx);
         // Frame committed: report render submission (double-clock step 2).
@@ -903,13 +1138,23 @@ fn install_cjk_font(ctx: &egui::Context) {
 
 fn main() -> Result<(), eframe::Error> {
     // Open the file passed as argv[1]; fall back to a scratch spike document.
-    let path = std::env::args().nth(1).unwrap_or_else(|| {
+    let cli_path = std::env::args().nth(1);
+    let path = cli_path.clone().unwrap_or_else(|| {
         let fallback = std::env::temp_dir().join("shimotsuki-spike-untitled.cs");
         std::fs::write(&fallback, "class Spike {\r\n    // 你好，世界！\r\n}\r\n")
             .expect("write fallback fixture");
         fallback.to_string_lossy().into_owned()
     });
     let (doc, events) = Document::open_file(&path).expect("open document");
+    // Workspace root is recorded exactly once at startup (DD-2): a CLI-opened
+    // file resolves level-2 (opened-file parent directory) via resolve_root;
+    // the scratch temp fallback is never a workspace, so root stays None.
+    // Popup jumps must never reset this field (anti-shrink contract).
+    let workspace_root = if cli_path.is_some() {
+        shimotsuki_core::resolve_root(None, Some(std::path::Path::new(&path)))
+    } else {
+        None
+    };
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title("Shimotsuki plan-B spike (egui)")
@@ -921,7 +1166,7 @@ fn main() -> Result<(), eframe::Error> {
         options,
         Box::new(move |cc| {
             install_cjk_font(&cc.egui_ctx);
-            let mut app = EditorApp::new(doc);
+            let mut app = EditorApp::new(doc, workspace_root);
             app.apply_events(&cc.egui_ctx, &events);
             Ok(Box::new(app))
         }),

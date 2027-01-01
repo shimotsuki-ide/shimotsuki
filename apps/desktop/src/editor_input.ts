@@ -176,4 +176,26 @@ export class FrontendInputBridge {
   async saveFile(): Promise<void> {
     await invoke("save_file");
   }
+
+  // —— nav-01 Search Everywhere (sub-3): thin host-command wrappers ——
+  // Same pattern as saveFile: host-level state (not per-buffer edits) that
+  // cannot go through execute_command. Events returned by open_file are fed
+  // back through onEvents exactly like execute(), so FileLoaded / FileSaved /
+  // TextChanged reach the DirtyTracker through the single event path.
+
+  /** Current workspace root (host-recorded, nav-01 DD-2); null = no workspace. */
+  async workspaceRoot(): Promise<string | null> {
+    return invoke<string | null>("workspace_root");
+  }
+
+  /** Host `open_file` (document swap). `updateRoot = false` prevents the
+   * workspace root from shrinking to the opened file's parent (DD-2/DD-3). */
+  async openFile(path: string, updateRoot?: boolean): Promise<CoreEvent[]> {
+    const events = await invoke<CoreEvent[]>("open_file", {
+      path,
+      updateRoot: updateRoot ?? true,
+    });
+    this.onEvents(events);
+    return events;
+  }
 }

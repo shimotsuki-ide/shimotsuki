@@ -1,0 +1,40 @@
+﻿{
+    "generated_at":  "2027-01-01T13:10:58.5656293+08:00",
+    "machine":  {
+                    "machine_id":  "desktop-5v58h7j",
+                    "os":  "Microsoft Windows 10 企业版",
+                    "cpu":  "12th Gen Intel(R) Core(TM) i7-12700KF",
+                    "physical_cores":  12,
+                    "logical_cores":  20,
+                    "total_ram_gb":  95.8,
+                    "nvme_detected":  false,
+                    "defender_realtime_enabled":  false,
+                    "display":  "1080p 60Hz (manual confirmation required)",
+                    "reference_machine_locked":  false
+                },
+    "cargo_profile":  "release",
+    "fixture":  {
+                    "path":  "C:\\Users\\15807\\AppData\\Local\\Temp\\shimotsuki-nav01-36244-ws",
+                    "files":  10000,
+                    "symbols":  10000,
+                    "truncated_files":  false,
+                    "synthetic":  true,
+                    "note":  "deterministic synthetic corpus: 10000 indexed files (2500 .cs with 4 symbols each, .md and extension-less mix) plus files inside ignored directories that the enumeration filters out"
+                },
+    "runs":  1,
+    "warmup_runs":  1,
+    "sample_count":  200,
+    "query_limit":  50,
+    "gate_budget_us":  100000,
+    "gate_pass":  true,
+    "gate_enforced":  false,
+    "stats":  {
+                  "count":  200,
+                  "p50_us":  6951,
+                  "p95_us":  8281,
+                  "p99_us":  9382,
+                  "max_us":  9774,
+                  "over_budget_count":  0
+              },
+    "reference_machine_note":  "The reference machine is not locked; this data is exploratory and does not constitute a gate conclusion. AC-5 sets no blocking gate (gate_enforced=false)."
+}

@@ -48,7 +48,13 @@
       "latency_cold_start_note": "（冷启动样本，仅记录）",
       "latency_frontend_note": "前端仅缓存视口快照；core 空闲估算见下方交叉核对。",
       "core_estimate_label": "core 空闲估算 {core} MiB",
-      "rope_estimate_label": "rope {rope} MiB"
+      "rope_estimate_label": "rope {rope} MiB",
+      "search_everywhere_placeholder": "搜索文件或符号",
+      "search_everywhere_empty_hint": "输入以搜索工作区文件与 C# 符号",
+      "search_everywhere_no_results": "无匹配结果",
+      "search_everywhere_files_group": "文件",
+      "search_everywhere_symbols_group": "符号",
+      "search_everywhere_key_hints": "↑↓ 选择 · Enter 打开 · Esc 关闭"
     }
   }
 }

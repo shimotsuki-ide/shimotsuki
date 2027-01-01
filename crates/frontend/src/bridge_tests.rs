@@ -52,6 +52,7 @@ fn variant_name(event: &CoreEvent) -> &'static str {
         CoreEvent::BracketMatchResult { .. } => "BracketMatchResult",
         CoreEvent::HighlightSpansReady { .. } => "HighlightSpansReady",
         CoreEvent::ThemeChanged { .. } => "ThemeChanged",
+        CoreEvent::SearchEverywhereResults { .. } => "SearchEverywhereResults",
     }
 }
 
@@ -178,7 +179,7 @@ fn golden_corpus_commands_flow_through_bridge() {
     let corpus = shimotsuki_protocol::ed01::GOLDEN_CORPUS_JSON;
     let root: serde_json::Value = serde_json::from_str(corpus).expect("corpus json");
     let commands = root["commands"].as_array().expect("commands array");
-    assert_eq!(commands.len(), 40);
+    assert_eq!(commands.len(), 41);
     let mut bridge = FrontendInputBridge::new(temp_doc("corpus"));
     for sample in commands {
         let raw = sample.to_string();
@@ -190,14 +191,14 @@ fn golden_corpus_commands_flow_through_bridge() {
     }
 }
 
-/// The frozen 20-event golden corpus must round-trip byte-identically and
+/// The frozen 21-event golden corpus must round-trip byte-identically and
 /// cover both events added by `sub-4a-theme-protocol` (SC-1).
 #[test]
 fn golden_corpus_events_cover_new_variants() {
     let corpus = shimotsuki_protocol::ed01::GOLDEN_CORPUS_JSON;
     let root: serde_json::Value = serde_json::from_str(corpus).expect("corpus json");
     let events = root["events"].as_array().expect("events array");
-    assert_eq!(events.len(), 20);
+    assert_eq!(events.len(), 21);
     let mut names = Vec::with_capacity(events.len());
     for sample in events {
         let raw = sample.to_string();
@@ -381,7 +382,7 @@ fn line_segments_handles_utf8_char_boundary_nested_and_cross_line_spans() {
 }
 
 #[test]
-fn ui_theme_resource_parses_12_chrome_keys_and_18_strings() {
+fn ui_theme_resource_parses_12_chrome_keys_and_24_strings() {
     let res = parse_ui_theme(UI_THEME_JSON).expect("embedded ui_theme resource");
     assert_eq!(
         res.chrome.light.get("background"),
@@ -392,7 +393,7 @@ fn ui_theme_resource_parses_12_chrome_keys_and_18_strings() {
         let dark = res.chrome.dark.get(key).unwrap_or_else(|| panic!("{key}"));
         assert_ne!(light, dark, "chrome.{key} must differ between modes");
     }
-    assert_eq!(res.strings.len(), 18);
+    assert_eq!(res.strings.len(), 24);
     for (key, value) in &res.strings {
         assert!(!value.is_empty(), "strings.zh_cn.{key}");
     }
@@ -629,4 +630,352 @@ fn cjk_font_and_vertical_line_layout_regression() {
     assert!(src.contains("egui::FontFamily::Monospace"));
     assert!(src.contains("format!(\"{:.1}\", mem.total_core_estimate_bytes as f64 / 1048576.0)"));
     assert!(src.contains("format!(\"{:.1}\", mem.rope_bytes as f64 / 1048576.0)"));
+}
+
+// —— NAV-01 sub-4-plan-b: Search Everywhere popup regression ——
+
+use std::path::{Path, PathBuf};
+use std::sync::mpsc;
+use std::time::{Duration, Instant};
+
+use shimotsuki_core::io::{SearchFileHit, SearchSymbolHit, SearchSymbolKind};
+
+use crate::search_everywhere::{
+    flatten, format_symbol_row, is_stale_response, move_selection, register_shift_press,
+    DirtyTracker, SearchPopupState, DOUBLE_SHIFT_WINDOW_MS, DEBOUNCE_MS, LIMIT,
+};
+
+/// DD-1 dirty-tracker contract, six scenarios (sub-3 DD-1 same source).
+#[test]
+fn dirty_tracker_six_scenarios_match_dd1() {
+    // 1. FileLoaded resets to a clean baseline.
+    let mut t = DirtyTracker::default();
+    t.on_text_changed(7);
+    t.on_file_loaded();
+    assert!(!t.is_dirty());
+    // 2. TextChanged marks dirty.
+    t.on_text_changed(8);
+    assert!(t.is_dirty());
+    // 3. FileSaved anchors the save point.
+    t.on_file_saved();
+    assert!(!t.is_dirty());
+    // 4. Editing after a save is dirty again.
+    t.on_text_changed(9);
+    assert!(t.is_dirty());
+    // 5. A never-edited document is clean.
+    let mut fresh = DirtyTracker::default();
+    fresh.on_file_loaded();
+    assert!(!fresh.is_dirty());
+    // 6. Approximate-deviation direction (S0 conservative): undo back to the
+    // save point still reports dirty, so the frontend takes the "extra save"
+    // path (same-fingerprint write) — never the "silent drop" path.
+    let mut u = DirtyTracker::default();
+    u.on_file_loaded();
+    u.on_text_changed(1);
+    u.on_file_saved();
+    u.on_text_changed(2);
+    assert!(u.is_dirty());
+}
+
+/// Keyboard entry + state machine pure functions (DD-4/DD-5), no egui context.
+#[test]
+fn popup_pure_functions_follow_dd4_dd5() {
+    let t0 = Instant::now();
+    let window = Duration::from_millis(DOUBLE_SHIFT_WINDOW_MS);
+    // register_shift_press: the first edge records only.
+    let (toggle, last) = register_shift_press(None, t0, window);
+    assert!(!toggle);
+    assert_eq!(last, Some(t0));
+    // Second edge within the window toggles and resets the pair.
+    let (toggle, last) = register_shift_press(last, t0 + Duration::from_millis(150), window);
+    assert!(toggle);
+    assert_eq!(last, None);
+    // An edge after the window elapsed restarts the window without toggling.
+    let (toggle, last) = register_shift_press(Some(t0), t0 + Duration::from_millis(400), window);
+    assert!(!toggle);
+    assert_eq!(last, Some(t0 + Duration::from_millis(400)));
+    // Triple press: after a toggle the third edge must not toggle again.
+    let (_, last) = register_shift_press(None, t0, window);
+    let (toggle2, last) = register_shift_press(last, t0 + Duration::from_millis(100), window);
+    assert!(toggle2);
+    let (toggle3, _) = register_shift_press(last, t0 + Duration::from_millis(150), window);
+    assert!(!toggle3);
+
+    // move_selection: wrap-around, single/empty clamp.
+    assert_eq!(move_selection(0, 5, -1), 4);
+    assert_eq!(move_selection(4, 5, 1), 0);
+    assert_eq!(move_selection(2, 5, 1), 3);
+    assert_eq!(move_selection(0, 1, -1), 0);
+    assert_eq!(move_selection(0, 0, 1), 0);
+
+    // is_stale_response: echoed query mismatch drops the whole package.
+    assert!(is_stale_response("beta", "alpha"));
+    assert!(!is_stale_response("alpha", "alpha"));
+
+    // format_symbol_row: 1-based display line, raw protocol kind string.
+    let hit = SearchSymbolHit {
+        score: 130,
+        name: "Alpha".to_string(),
+        kind: SearchSymbolKind::Class,
+        relative_path: "src/Alpha.cs".to_string(),
+        absolute_path: PathBuf::from("C:/demo/src/Alpha.cs"),
+        start_line: 2,
+        start_byte: 7,
+    };
+    assert_eq!(format_symbol_row(&hit), "Alpha · Class · src/Alpha.cs:3");
+
+    // flatten: files first, symbols after, indices continuous across groups.
+    let files: Vec<SearchFileHit> = (0..2)
+        .map(|i| SearchFileHit {
+            score: 100 + i,
+            relative_path: format!("src/F{i}.cs"),
+            absolute_path: PathBuf::from(format!("/w/src/F{i}.cs")),
+        })
+        .collect();
+    let symbols: Vec<SearchSymbolHit> = (0..3)
+        .map(|i: usize| SearchSymbolHit {
+            score: i as i64,
+            name: format!("S{i}"),
+            kind: SearchSymbolKind::Method,
+            relative_path: format!("src/S{i}.cs"),
+            absolute_path: PathBuf::from(format!("/w/src/S{i}.cs")),
+            start_line: i,
+            start_byte: 0,
+        })
+        .collect();
+    let rows = flatten(&files, &symbols);
+    assert_eq!(rows.len(), 5);
+    assert!(matches!(rows[0], crate::search_everywhere::SearchRow::File(_)));
+    assert!(matches!(rows[1], crate::search_everywhere::SearchRow::File(_)));
+    assert!(matches!(rows[2], crate::search_everywhere::SearchRow::Symbol(_)));
+    assert!(matches!(rows[4], crate::search_everywhere::SearchRow::Symbol(_)));
+}
+
+/// Popup state: toggle snapshots the root, debounce deadline captures the
+/// query at expiry, new input re-arms the deadline, reset clears everything.
+#[test]
+fn popup_state_debounce_and_toggle_reset() {
+    let t0 = Instant::now();
+    let mut popup = SearchPopupState::default();
+    popup.toggle(Some(PathBuf::from("/w")));
+    assert!(popup.open);
+    assert_eq!(popup.workspace_root.as_deref(), Some(Path::new("/w")));
+
+    popup.on_query_changed("Alpha".to_string(), t0);
+    assert!(popup.take_due_query(t0).is_none(), "before the deadline");
+    let captured = popup.take_due_query(t0 + Duration::from_millis(DEBOUNCE_MS));
+    assert_eq!(captured.as_deref(), Some("Alpha"));
+
+    // A new keystroke re-arms the deadline (and resets the selection).
+    popup.on_query_changed("Bet".to_string(), t0);
+    assert_eq!(popup.selected, 0);
+    assert!(popup.take_due_query(t0 + Duration::from_millis(50)).is_none());
+    assert_eq!(
+        popup
+            .take_due_query(t0 + Duration::from_millis(DEBOUNCE_MS + 50))
+            .as_deref(),
+        Some("Bet")
+    );
+
+    // Toggle closed clears the full query state (fresh empty state next open).
+    popup.toggle(None);
+    assert!(!popup.open);
+    assert!(popup.query.is_empty());
+    assert!(popup.results_files.is_empty() && popup.results_symbols.is_empty());
+    assert_eq!(popup.selected, 0);
+    assert!(popup.workspace_root.is_none());
+}
+
+/// Async delivery integration (DD-7): the channel mounted via
+/// `set_event_sender` receives the background results; `root: None` answers
+/// synchronously with empty lanes through the execute return value.
+#[test]
+fn search_everywhere_results_arrive_via_event_channel() {
+    let dir = std::env::temp_dir().join(format!(
+        "shimotsuki-frontend-nav01-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or_default()
+    ));
+    std::fs::create_dir_all(&dir).expect("mkdir workspace fixture");
+    std::fs::write(dir.join("Alpha.cs"), "class Alpha {\r\n}\r\n").expect("write hit fixture");
+    let doc_path = dir.join("doc.cs");
+    std::fs::write(&doc_path, "class Doc {\r\n}\r\n").expect("write doc fixture");
+    let (doc, _) = Document::open_file(&doc_path).expect("open");
+    let mut bridge = FrontendInputBridge::new(doc);
+    let (tx, rx) = mpsc::channel();
+    bridge.document().set_event_sender(tx);
+
+    // root: None → the deterministic synchronous path returns the event
+    // directly with empty lanes (frozen thread semantics, sub-2).
+    let events = bridge
+        .execute(CoreCommand::SearchEverywhere {
+            query: "Alpha".into(),
+            limit: LIMIT,
+            root: None,
+        })
+        .expect("root-less search");
+    assert_eq!(events.len(), 1);
+    assert!(matches!(
+        &events[0],
+        CoreEvent::SearchEverywhereResults { files, symbols, .. }
+            if files.is_empty() && symbols.is_empty()
+    ));
+    // Drain the channel of the synchronous echo before the workspace query.
+    while rx.try_recv().is_ok() {}
+
+    // Real workspace → execute returns immediately; the results arrive via
+    // the channel within a bounded recv_timeout polling loop.
+    let events = bridge
+        .execute(CoreCommand::SearchEverywhere {
+            query: "Alpha".into(),
+            limit: LIMIT,
+            root: Some(dir.clone()),
+        })
+        .expect("workspace search");
+    assert!(events.is_empty(), "background path is non-blocking");
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let mut result = None;
+    while Instant::now() < deadline {
+        match rx.recv_timeout(Duration::from_millis(50)) {
+            Ok(CoreEvent::SearchEverywhereResults {
+                query, files, symbols, ..
+            }) => {
+                assert_eq!(query, "Alpha");
+                result = Some((files, symbols));
+                break;
+            }
+            Ok(_) => continue,
+            Err(mpsc::RecvTimeoutError::Timeout) => continue,
+            Err(err) => panic!("event channel error: {err}"),
+        }
+    }
+    let (files, symbols) = result.expect("SearchEverywhereResults within deadline");
+    assert!(files.iter().any(|f| f.relative_path == "Alpha.cs"));
+    assert!(symbols.iter().any(|s| s.name == "Alpha" && s.start_line == 0));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The six frozen `search_everywhere_*` string keys exist, are non-empty and
+/// carry no leftover `{param}` placeholders.
+#[test]
+fn search_everywhere_string_keys_exist_and_are_clean() {
+    let res = parse_ui_theme(UI_THEME_JSON).expect("embedded ui_theme resource");
+    for key in [
+        "search_everywhere_placeholder",
+        "search_everywhere_empty_hint",
+        "search_everywhere_no_results",
+        "search_everywhere_files_group",
+        "search_everywhere_symbols_group",
+        "search_everywhere_key_hints",
+    ] {
+        let value = res.tr(key, &[]);
+        assert!(!value.is_empty(), "{key} must not be empty");
+        assert!(
+            !value.contains('{') && !value.contains('}'),
+            "residual param in {key}"
+        );
+    }
+}
+
+/// Source contract of the new module: no CJK and no hex color literals outside
+/// comments; the state-machine section is egui-free (SC-6 structural proof);
+/// the draw section is the only egui consumer.
+#[test]
+fn search_everywhere_module_source_contract() {
+    let src = include_str!("search_everywhere.rs").replace("\r\n", "\n");
+    let code_lines: String = src
+        .lines()
+        .filter(|line| {
+            let trimmed = line.trim_start();
+            !(trimmed.starts_with("//") || trimmed.starts_with("/*") || trimmed.starts_with('*'))
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    for ch in code_lines.chars() {
+        assert!(
+            !('\u{4e00}'..='\u{9fff}').contains(&ch),
+            "CJK in search_everywhere code: {ch}"
+        );
+    }
+    assert!(!contains_hex_color_literal(&code_lines));
+
+    let (state_machine, draw) = src
+        .split_once("draw-only, no state authority")
+        .expect("draw section marker comment");
+    assert!(
+        !state_machine.contains("egui::"),
+        "the state machine section must be free of egui:: type references (SC-6)"
+    );
+    assert!(draw.contains("egui::Area"), "draw section owns the overlay");
+    assert!(draw.contains("request_focus"), "query input keeps focus");
+    assert!(draw.contains("selectable_label"), "selected row highlight");
+    assert!(code_lines.contains("resources.tr("), "text via resources.tr");
+    for key in [
+        "search_everywhere_placeholder",
+        "search_everywhere_empty_hint",
+        "search_everywhere_no_results",
+        "search_everywhere_files_group",
+        "search_everywhere_symbols_group",
+        "search_everywhere_key_hints",
+    ] {
+        assert!(
+            code_lines.contains(&format!("\"{key}\"")),
+            "missing string key {key}"
+        );
+    }
+    for token in [
+        "pub const LIMIT: u32 = 20",
+        "pub const DEBOUNCE_MS: u64 = 100",
+        "pub const DOUBLE_SHIFT_WINDOW_MS: u64 = 300",
+    ] {
+        assert!(src.contains(token), "missing frozen constant {token}");
+    }
+}
+
+/// main.rs wiring follows the DD contracts (SC-8): modifier boolean edge
+/// detection, channel mount + results-only drain, protocol open path behind
+/// the dirty gate, startup-only root, and an explicit notice on every open
+/// failure branch.
+#[test]
+fn main_rs_search_everywhere_wiring_follows_dd_contracts() {
+    let src = include_str!("main.rs").replace("\r\n", "\n");
+    // DD-4: boolean frame-edge detection of modifiers.shift (no Key event).
+    assert!(src.contains("i.modifiers.shift"));
+    assert!(src.contains("prev_shift"));
+    assert!(src.contains("register_shift_press("));
+    assert!(src.contains("search_everywhere::DOUBLE_SHIFT_WINDOW_MS"));
+    // DD-7: channel mounted at startup, drained per frame, results only.
+    assert!(src.contains("set_event_sender"));
+    assert!(src.contains("try_recv"));
+    assert!(src.contains("SearchEverywhereResults"));
+    // DD-3: open via the CoreCommand protocol path, dirty gate in front,
+    // frozen symbol sequence (empty range at start_byte, viewport top line).
+    let save_at = src.find("CoreCommand::SaveFile").expect("dirty gate save");
+    let open_at = src
+        .find("CoreCommand::OpenFile { path }")
+        .expect("protocol open path");
+    assert!(save_at < open_at, "the dirty gate must precede OpenFile");
+    assert!(src.contains("is_dirty()"));
+    assert!(src.contains("start_byte..start_byte"));
+    assert!(src.contains("visible_lines: VISIBLE_LINES"));
+    // DD-2: root recorded once at startup via the frozen resolve_root contract.
+    assert!(src.contains("resolve_root(None, Some("));
+    assert!(src.contains("search_everywhere::LIMIT"));
+    // MUST-FIX: every open-path failure branch surfaces a notice (S0), and the
+    // open path is only reachable through the bridge (no Document shortcut).
+    assert!(src.contains("err.events()"));
+    assert!(src.contains("self.notice = Some((err.to_string(), None))"));
+    // R2 fix: the fallback notice is unconditional — never gated on the
+    // error carrying no events (an io-class save failure surfaces as
+    // CoreEvent::IoError, which has no dedicated arm).
+    assert!(
+        !src.contains("if events.is_empty()"),
+        "surface_error must set the fallback notice unconditionally"
+    );
+    // The startup constructor stays the only direct Document::open_file call
+    // site; runtime opens go through CoreCommand::OpenFile via the bridge.
+    assert!(src.matches("Document::open_file(&path)").count() == 1);
 }

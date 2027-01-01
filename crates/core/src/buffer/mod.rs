@@ -6,7 +6,7 @@ pub mod rope;
 use std::cell::{Cell, RefCell};
 use std::fs;
 use std::path::PathBuf;
-use std::sync::{mpsc, Mutex};
+use std::sync::{mpsc, Arc, Mutex};
 
 use std::ops::Range;
 
@@ -19,7 +19,10 @@ use crate::edit::{
 use crate::config::theme::{load_theme_mode, save_theme_mode, ThemeConfigError};
 use crate::io::atomic_write::{ensure_writable, write_atomic};
 use crate::io::external_change::{ExternalChangeChoice, ExternalChangeDetector, FileFingerprint};
-use crate::io::{io_error_code, CoreCommand, CoreEvent, FileIoError, IoErrorCode, IoStage, ReadOnlyReason};
+use crate::io::{
+    io_error_code, CoreCommand, CoreEvent, FileIoError, IoErrorCode, IoStage, ReadOnlyReason,
+    SearchFileHit, SearchSymbolHit,
+};
 use crate::perf::{InputOrigin, LatencyRecorder, LatencyStats};
 
 use crate::highlight::degrade::{
@@ -84,6 +87,20 @@ fn highlight_tier_event(
     }
 }
 
+/// Search-everywhere runtime state, shared with background build threads.
+/// Wrapped in Arc so the cache survives `*self = doc` rebuilds on OpenFile.
+#[derive(Debug, Clone, Default)]
+struct SearchRuntime {
+    state: Arc<Mutex<SearchRuntimeState>>,
+}
+
+#[derive(Debug, Default)]
+struct SearchRuntimeState {
+    /// Root of the cached snapshot; a command with a different root rebuilds.
+    root: Option<PathBuf>,
+    index: Option<Arc<crate::search::SearchIndex>>,
+}
+
 /// Core-side document owning the buffer, disk baseline and watcher.
 ///
 /// `write_lock` serializes concurrent saves targeting the same path.
@@ -100,6 +117,7 @@ pub struct Document {
     highlighter: Highlighter,
     theme_mode: ThemeMode,
     palettes: ThemePalettes,
+    search_runtime: SearchRuntime,
 }
 
 impl Document {
@@ -226,6 +244,7 @@ impl Document {
                 highlighter,
                 theme_mode,
                 palettes,
+                search_runtime: SearchRuntime::default(),
             },
             events,
         ))
@@ -999,12 +1018,17 @@ impl Document {
                 // over so an earlier SetTheme is not silently reset to Light.
                 let theme_mode = self.theme_mode;
                 let palettes = self.palettes.clone();
+                // The search snapshot cache survives the rebuild the same way
+                // (Arc-shared); a command with a different root rebuilds, so
+                // the carried cache can never serve stale content.
+                let search_runtime = self.search_runtime.clone();
                 let (mut doc, mut events) = match Self::open_file(path) {
                     Ok(pair) => pair,
                     Err(err) => return Err(self.finish_err(err, Vec::new())),
                 };
                 doc.theme_mode = theme_mode;
                 doc.palettes = palettes;
+                doc.search_runtime = search_runtime;
                 // `open_file` emits a Light ThemeChanged; replace it with the
                 // inherited theme right after FileLoaded.
                 events.retain(|event| !matches!(event, CoreEvent::ThemeChanged { .. }));
@@ -1424,6 +1448,10 @@ impl Document {
                 });
                 Ok(self.finish_ok(events))
             }
+            // —— nav-01: Search Everywhere ——
+            CoreCommand::SearchEverywhere { query, limit, root } => {
+                Ok(self.execute_search_everywhere(query, limit, root))
+            }
         }
     }
 
@@ -1469,7 +1497,95 @@ impl Document {
             CoreCommand::QueryHighlightSpans { .. } => "QueryHighlightSpans",
             CoreCommand::SetTheme { .. } => "SetTheme",
             CoreCommand::SetHighlightEnabled { .. } => "SetHighlightEnabled",
+            CoreCommand::SearchEverywhere { .. } => "SearchEverywhere",
         }
+    }
+
+    /// Execute the NAV-01 Search Everywhere command.
+    ///
+    /// Thread semantics (design.md 定稿): the call always returns immediately.
+    /// The root-less path (no workspace) answers synchronously with an empty
+    /// result event — a deterministic path that never needs a thread. Every
+    /// other path spawns one short-lived background thread for the blocking
+    /// [`crate::search::SearchIndex::build`] and the pure in-memory query and
+    /// delivers the results through the existing event channel, so neither the
+    /// event loop nor typing is ever blocked. The snapshot cache is keyed by
+    /// root (a command with a different root rebuilds; last write wins).
+    ///
+    /// The asynchronous path does not go through `finish_ok` (there is no
+    /// pending seq to mark) — the same semantics as the existing
+    /// `ReportRenderSubmitted` async delivery; the ED-01 latency vocabulary is
+    /// untouched.
+    fn execute_search_everywhere(
+        &mut self,
+        query: String,
+        limit: u32,
+        root: Option<PathBuf>,
+    ) -> Vec<CoreEvent> {
+        let Some(root) = root else {
+            return self.finish_ok(vec![CoreEvent::SearchEverywhereResults {
+                query,
+                files: Vec::new(),
+                symbols: Vec::new(),
+                truncated: false,
+            }]);
+        };
+        let event_tx = self.event_tx.clone();
+        let runtime = self.search_runtime.state.clone();
+        std::thread::spawn(move || {
+            // Cache hit (same root) → query the existing snapshot; otherwise
+            // build on this thread (blocking is fine here) and store it back
+            // under the lock (last write wins).
+            let cached = {
+                let state = runtime.lock().expect("search runtime lock poisoned");
+                match (&state.root, &state.index) {
+                    (Some(cached_root), Some(index)) if cached_root == &root => {
+                        Some(Arc::clone(index))
+                    }
+                    _ => None,
+                }
+            };
+            let index = match cached {
+                Some(index) => index,
+                None => match crate::search::SearchIndex::build(&root) {
+                    Ok(index) => {
+                        let index = Arc::new(index);
+                        let mut state = runtime.lock().expect("search runtime lock poisoned");
+                        state.root = Some(root.clone());
+                        state.index = Some(Arc::clone(&index));
+                        index
+                    }
+                    // An invalid root is the only error surface of the search
+                    // module: it yields an empty result event, never a panic
+                    // or an `Err` return.
+                    Err(_) => {
+                        if let Some(tx) = &event_tx {
+                            let _ = tx.send(CoreEvent::SearchEverywhereResults {
+                                query,
+                                files: Vec::new(),
+                                symbols: Vec::new(),
+                                truncated: false,
+                            });
+                        }
+                        return;
+                    }
+                },
+            };
+            let results = index.query(&query, limit as usize);
+            let event = CoreEvent::SearchEverywhereResults {
+                query,
+                files: results.files.iter().map(SearchFileHit::from).collect(),
+                symbols: results.symbols.iter().map(SearchSymbolHit::from).collect(),
+                truncated: results.truncated,
+            };
+            // No event channel attached → the results are naturally dropped.
+            if let Some(tx) = &event_tx {
+                let _ = tx.send(event);
+            }
+        });
+        // Non-blocking: the command returns immediately; the results arrive
+        // asynchronously through the event channel.
+        Vec::new()
     }
 
     fn run_editor(
@@ -2232,5 +2348,221 @@ mod assist_tests {
             )));
             assert_eq!(fs::read(&source).unwrap(), original);
         });
+    }
+}
+
+#[cfg(test)]
+mod search_tests {
+    use super::*;
+    use crate::io::SearchSymbolKind;
+    use crate::test_support::{write_file, TestDir};
+    use std::time::Duration;
+
+    /// Static fixture (test-infrastructure exception, same as the search
+    /// module tests: the write happens in the test setup, never on the
+    /// retrieval path).
+    const NAV01_SAMPLE_CS: &str = "public class Alpha\n{\n    public void Run() { }\n}\n";
+
+    fn nav01_workspace(tag: &str) -> TestDir {
+        let dir = TestDir::new(tag);
+        write_file(&dir.path.join("src/Alpha.cs"), NAV01_SAMPLE_CS);
+        dir
+    }
+
+    fn expect_results(event: CoreEvent, tag: &str) -> CoreEvent {
+        match event {
+            CoreEvent::SearchEverywhereResults { .. } => event,
+            other => panic!("{tag}: unexpected event: {other:?}"),
+        }
+    }
+
+    /// SC-6 ①: no workspace (`root: None`) → the empty result event is
+    /// answered synchronously (deterministic path, no thread).
+    #[test]
+    fn search_everywhere_without_root_answers_synchronously_with_empty_lanes() {
+        let dir = TestDir::new("doc-nav01-noroot");
+        let path = dir.file("doc.cs");
+        fs::write(&path, b"class Doc {}").unwrap();
+        let (tx, rx) = mpsc::channel();
+        let mut doc = Document::open_file(&path).unwrap().0.with_event_sender(tx);
+
+        let events = doc
+            .execute(CoreCommand::SearchEverywhere {
+                query: "Alpha".into(),
+                limit: 10,
+                root: None,
+            })
+            .unwrap();
+        assert_eq!(events.len(), 1, "root-less path answers synchronously");
+        match expect_results(events.into_iter().next().unwrap(), "root: None") {
+            CoreEvent::SearchEverywhereResults {
+                query,
+                files,
+                symbols,
+                truncated,
+            } => {
+                assert_eq!(query, "Alpha");
+                assert!(files.is_empty());
+                assert!(symbols.is_empty());
+                assert!(!truncated);
+            }
+            other => panic!("unexpected event: {other:?}"),
+        }
+        assert!(
+            rx.try_recv().is_ok(),
+            "the synchronous event must also reach the channel"
+        );
+    }
+
+    /// SC-6 ②: a real workspace → `execute` returns immediately (empty list,
+    /// non-blocking assertion) and the results arrive through the event
+    /// channel with the query echoed and both lanes populated.
+    #[test]
+    fn search_everywhere_runs_in_background_and_replies_via_event_tx() {
+        let dir = nav01_workspace("doc-nav01-bg");
+        let doc_path = dir.file("doc.cs");
+        fs::write(&doc_path, b"class Doc {}").unwrap();
+        let (tx, rx) = mpsc::channel();
+        let mut doc = Document::open_file(&doc_path).unwrap().0.with_event_sender(tx);
+
+        let events = doc
+            .execute(CoreCommand::SearchEverywhere {
+                query: "Alpha".into(),
+                limit: 10,
+                root: Some(dir.path.clone()),
+            })
+            .unwrap();
+        assert!(
+            events.is_empty(),
+            "execute must return immediately without blocking: {events:?}"
+        );
+        let event = rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("results event within the timeout");
+        match expect_results(event, "background") {
+            CoreEvent::SearchEverywhereResults {
+                query,
+                files,
+                symbols,
+                truncated,
+            } => {
+                assert_eq!(query, "Alpha", "the query must be echoed verbatim");
+                assert!(
+                    files
+                        .iter()
+                        .any(|hit| hit.relative_path == "src/Alpha.cs"),
+                    "the fixture file must be hit: {files:?}"
+                );
+                assert!(
+                    symbols
+                        .iter()
+                        .any(|hit| hit.name == "Alpha"
+                            && hit.kind == SearchSymbolKind::Class),
+                    "the fixture symbol must be hit: {symbols:?}"
+                );
+                assert!(!truncated);
+            }
+            other => panic!("unexpected event: {other:?}"),
+        }
+    }
+
+    /// SC-6 ③: the second query on the same root reuses the cached snapshot
+    /// (identical results); a different root rebuilds its own snapshot.
+    #[test]
+    fn search_everywhere_reuses_the_snapshot_per_root_and_rebuilds_on_change() {
+        let dir = nav01_workspace("doc-nav01-cache");
+        write_file(&dir.path.join("other/Beta.cs"), "public class Beta { }\n");
+        let doc_path = dir.file("doc.cs");
+        fs::write(&doc_path, b"class Doc {}").unwrap();
+        let (tx, rx) = mpsc::channel();
+        let mut doc = Document::open_file(&doc_path).unwrap().0.with_event_sender(tx);
+
+        let run = |doc: &mut Document,
+                   rx: &mpsc::Receiver<CoreEvent>,
+                   query: &'static str,
+                   root: PathBuf|
+         -> CoreEvent {
+            let events = doc
+                .execute(CoreCommand::SearchEverywhere {
+                    query: query.into(),
+                    limit: 10,
+                    root: Some(root),
+                })
+                .unwrap();
+            assert!(events.is_empty(), "background path returns immediately");
+            expect_results(
+                rx.recv_timeout(Duration::from_secs(5))
+                    .expect("results event"),
+                "cached run",
+            )
+        };
+
+        let first = run(
+            &mut doc,
+            &rx,
+            "Alpha",
+            dir.path.clone(),
+        );
+        let second = run(&mut doc, &rx, "Alpha", dir.path.clone());
+        assert_eq!(
+            first, second,
+            "the cached snapshot must yield identical results"
+        );
+
+        // A different root must rebuild: root2 only knows its own file set.
+        let dir2 = TestDir::new("doc-nav01-cache-root2");
+        write_file(&dir2.path.join("Gamma.cs"), "public class Gamma { }\n");
+        let event = run(&mut doc, &rx, "Gamma", dir2.path.clone());
+        match event {
+            CoreEvent::SearchEverywhereResults { files, symbols, .. } => {
+                assert!(
+                    symbols.iter().any(|hit| hit.name == "Gamma"),
+                    "the rebuilt root2 snapshot must hit Gamma: {symbols:?}"
+                );
+                assert!(
+                    !files.iter().any(|hit| hit.relative_path == "src/Alpha.cs"),
+                    "root2 must not serve root1's files: {files:?}"
+                );
+            }
+            other => panic!("unexpected event: {other:?}"),
+        }
+    }
+
+    /// SC-6 ④: an invalid root → an empty result event arrives (no panic,
+    /// no `Err` return).
+    #[test]
+    fn search_everywhere_with_an_invalid_root_yields_empty_results() {
+        let dir = TestDir::new("doc-nav01-invalid");
+        let doc_path = dir.file("doc.cs");
+        fs::write(&doc_path, b"class Doc {}").unwrap();
+        let (tx, rx) = mpsc::channel();
+        let mut doc = Document::open_file(&doc_path).unwrap().0.with_event_sender(tx);
+        let missing = std::env::temp_dir().join("shimotsuki-doc-nav01-missing-root");
+
+        let events = doc
+            .execute(CoreCommand::SearchEverywhere {
+                query: "Alpha".into(),
+                limit: 10,
+                root: Some(missing),
+            })
+            .unwrap();
+        assert!(events.is_empty(), "background path returns immediately");
+        let event = rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("empty results event within the timeout");
+        match expect_results(event, "invalid root") {
+            CoreEvent::SearchEverywhereResults {
+                query,
+                files,
+                symbols,
+                truncated,
+            } => {
+                assert_eq!(query, "Alpha");
+                assert!(files.is_empty());
+                assert!(symbols.is_empty());
+                assert!(!truncated);
+            }
+            other => panic!("unexpected event: {other:?}"),
+        }
     }
 }

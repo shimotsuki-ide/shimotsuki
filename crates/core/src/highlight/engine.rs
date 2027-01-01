@@ -1749,3 +1749,26 @@ fn sort_spans(spans: &mut [HighlightSpan]) {
             .then_with(|| left.class.cmp(&right.class))
     });
 }
+
+impl ParserPool {
+    /// Authorized parse entry for read-only consumers inside the crate
+    /// (`search`): the `.parse(` literal call must stay inside the highlight
+    /// module (the isolation red line pinned by `degrade_tests` and
+    /// `engine_tests`), so non-highlight modules go through this wrapper
+    /// instead of touching a `Parser` directly.
+    ///
+    /// Appended here (not in a new file) so the call site stays inside the
+    /// existing isolation-test whitelist; the inherent impl is crate-visible
+    /// only, so the highlight public API stays frozen (ED-02 contract):
+    /// no existing signature or word list changes, nothing new becomes `pub`.
+    /// `Err` means the parser for `lang` could not be created; `Ok(None)`
+    /// means the parse did not complete (the caller counts both as skipped).
+    pub(crate) fn parse_readonly(
+        &mut self,
+        lang: HighlightLanguage,
+        text: &str,
+    ) -> Result<Option<Tree>, tree_sitter::LanguageError> {
+        let parser = self.parser(lang)?;
+        Ok(parser.parse(text, None))
+    }
+}

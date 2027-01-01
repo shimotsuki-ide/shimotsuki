@@ -5,7 +5,7 @@
 //! the one-way generation chain with contract tests:
 //!
 //! 1. golden corpus (`bindings/golden_corpus.json`): one representative JSON
-//!    sample per `CoreCommand` (40) / `CoreEvent` (20) variant;
+//!    sample per `CoreCommand` (41) / `CoreEvent` (21) variant;
 //! 2. serde round-trip: every sample deserializes into the core type and
 //!    re-serializes byte-identically (compact canonical form);
 //! 3. ts-rs export: `bindings/ed01.d.ts` is regenerated from Rust types and
@@ -29,3 +29,9 @@ pub use shimotsuki_core::{
     HighlightSpanWire, IndentDirection, MemoryBudgetReport, RgbColor, ThemeMode, ThemePalette,
     ThemePalettes, ThemeSlot, ViewportLine,
 };
+
+// nav-01 search payload types (wire projections of the sub-1 search hit
+// types). Re-exported from the `io` module path: `shimotsuki_core::lib.rs` is
+// outside this sub's allowed change set, and `io` is a public module, so the
+// public surface of this crate is identical.
+pub use shimotsuki_core::io::{SearchFileHit, SearchSymbolHit, SearchSymbolKind};

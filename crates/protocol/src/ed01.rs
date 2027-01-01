@@ -19,7 +19,7 @@ pub const COMMITTED_BINDINGS: &str = include_str!("../bindings/ed01.d.ts");
 /// fresh generation (the only sanctioned way to update it).
 pub const REGEN_ENV: &str = "SHIMOTSUKI_REGEN_BINDINGS";
 
-/// All 40 `CoreCommand` variants (design.md background §已落地代码取证).
+/// All 41 `CoreCommand` variants (design.md background §已落地代码取证).
 pub const COMMAND_VARIANTS: &[&str] = &[
     // sub-1
     "OpenFile",
@@ -68,9 +68,11 @@ pub const COMMAND_VARIANTS: &[&str] = &[
     "QueryHighlightSpans",
     "SetTheme",
     "SetHighlightEnabled",
+    // nav-01
+    "SearchEverywhere",
 ];
 
-/// All 20 `CoreEvent` variants.
+/// All 21 `CoreEvent` variants.
 pub const EVENT_VARIANTS: &[&str] = &[
     // sub-1
     "FileLoaded",
@@ -97,6 +99,8 @@ pub const EVENT_VARIANTS: &[&str] = &[
     // sub-4a: theme slots and pull-based viewport highlight spans
     "HighlightSpansReady",
     "ThemeChanged",
+    // nav-01
+    "SearchEverywhereResults",
 ];
 
 #[cfg(test)]
@@ -107,6 +111,7 @@ mod tests {
         CoreCommand, CoreEvent, HighlightSpanWire, InputOrigin, MemoryBudgetReport, RgbColor,
         ThemeMode, ThemePalette, ThemeSlot, ViewportSlice,
     };
+    use shimotsuki_core::io::{SearchFileHit, SearchSymbolHit, SearchSymbolKind};
     use ts_rs::TS;
 
     fn parse_corpus() -> (Vec<Value>, Vec<Value>) {
@@ -143,10 +148,10 @@ mod tests {
     #[test]
     fn corpus_counts_match_frozen_protocol() {
         let (commands, events) = parse_corpus();
-        assert_eq!(commands.len(), 40, "40 command samples required");
-        assert_eq!(events.len(), 20, "20 event samples required");
-        assert_eq!(COMMAND_VARIANTS.len(), 40);
-        assert_eq!(EVENT_VARIANTS.len(), 20);
+        assert_eq!(commands.len(), 41, "41 command samples required");
+        assert_eq!(events.len(), 21, "21 event samples required");
+        assert_eq!(COMMAND_VARIANTS.len(), 41);
+        assert_eq!(EVENT_VARIANTS.len(), 21);
     }
 
     #[test]
@@ -163,11 +168,11 @@ mod tests {
         expected_evt.sort();
         assert_eq!(
             cmd_names, expected_cmd,
-            "command corpus must cover exactly the 40 frozen variants"
+            "command corpus must cover exactly the 41 frozen variants"
         );
         assert_eq!(
             evt_names, expected_evt,
-            "event corpus must cover exactly the 20 frozen variants"
+            "event corpus must cover exactly the 21 frozen variants"
         );
     }
 
@@ -211,6 +216,53 @@ mod tests {
             "u128 full range must survive the string transport"
         );
         assert_eq!(serde_json::to_string(&parsed).unwrap(), raw);
+    }
+
+    /// NAV-01: fieldless `SearchSymbolKind` variants serialize as plain
+    /// strings (same style as `ThemeMode`). (This lives here instead of
+    /// `io/mod.rs` because core has no `serde_json` and its Cargo.toml must
+    /// stay untouched.)
+    #[test]
+    fn search_symbol_kind_serializes_as_a_bare_string() {
+        assert_eq!(
+            serde_json::to_string(&SearchSymbolKind::Class).unwrap(),
+            "\"Class\""
+        );
+        assert_eq!(
+            serde_json::to_string(&SearchSymbolKind::Property).unwrap(),
+            "\"Property\""
+        );
+    }
+
+    /// NAV-01: the result event round-trips byte-identically (the corpus
+    /// round-trip tests cover it too; this pins the wire shape explicitly).
+    #[test]
+    fn search_everywhere_results_roundtrip_is_byte_identical() {
+        let event = CoreEvent::SearchEverywhereResults {
+            query: "Alpha".to_string(),
+            files: vec![SearchFileHit {
+                score: 130,
+                relative_path: "src/Alpha.cs".to_string(),
+                absolute_path: "C:/demo/src/Alpha.cs".into(),
+            }],
+            symbols: vec![SearchSymbolHit {
+                score: 130,
+                name: "Alpha".to_string(),
+                kind: SearchSymbolKind::Class,
+                relative_path: "src/Alpha.cs".to_string(),
+                absolute_path: "C:/demo/src/Alpha.cs".into(),
+                start_line: 0,
+                start_byte: 0,
+            }],
+            truncated: false,
+        };
+        let json = serde_json::to_string(&event).unwrap();
+        assert_eq!(
+            json,
+            "{\"SearchEverywhereResults\":{\"query\":\"Alpha\",\"files\":[{\"score\":130,\"relative_path\":\"src/Alpha.cs\",\"absolute_path\":\"C:/demo/src/Alpha.cs\"}],\"symbols\":[{\"score\":130,\"name\":\"Alpha\",\"kind\":\"Class\",\"relative_path\":\"src/Alpha.cs\",\"absolute_path\":\"C:/demo/src/Alpha.cs\",\"start_line\":0,\"start_byte\":0}],\"truncated\":false}}"
+        );
+        let parsed: CoreEvent = serde_json::from_str(&json).unwrap();
+        assert_eq!(parsed, event);
     }
 
     #[test]
@@ -263,6 +315,12 @@ mod tests {
         RgbColor::export_all_to(&dir)?;
         ThemePalette::export_all_to(&dir)?;
         HighlightSpanWire::export_all_to(&dir)?;
+        // nav-01 search payload types (wire projections of the sub-1 search
+        // hit types; the explicit exports follow the sub-4a precedent —
+        // re-exporting is harmless).
+        SearchSymbolKind::export_all_to(&dir)?;
+        SearchFileHit::export_all_to(&dir)?;
+        SearchSymbolHit::export_all_to(&dir)?;
 
         let mut names: Vec<String> = std::fs::read_dir(&dir)?
             .filter_map(|e| e.ok())

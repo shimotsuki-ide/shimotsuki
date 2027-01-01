@@ -307,6 +307,19 @@ pub enum CoreCommand {
     SetHighlightEnabled {
         enabled: bool,
     },
+    // —— nav-01: Search Everywhere ——
+    /// Search the workspace files and C# symbols (NAV-01). The workspace root is
+    /// supplied by the caller (core never discovers roots on its own); `None`
+    /// yields an empty result event. Execution runs on a background thread: this
+    /// command returns immediately without blocking the caller (see「线程语义」).
+    SearchEverywhere {
+        query: String,
+        /// Maximum hits per lane (files / symbols each truncate independently).
+        limit: u32,
+        /// Workspace root resolved by the caller (e.g. via `search::resolve_root`).
+        /// `None` means "no workspace" and yields empty lanes.
+        root: Option<PathBuf>,
+    },
 }
 
 /// Events emitted by Rust core to any frontend implementation.
@@ -390,6 +403,102 @@ pub enum CoreEvent {
         theme: ThemeMode,
         palette: ThemePalette,
     },
+    // —— nav-01: Search Everywhere ——
+    /// Result of a `SearchEverywhere` command, emitted from the background search
+    /// thread. `query` echoes the requested query so the frontend can drop stale
+    /// responses that arrive out of order (background execution).
+    SearchEverywhereResults {
+        query: String,
+        files: Vec<SearchFileHit>,
+        symbols: Vec<SearchSymbolHit>,
+        truncated: bool,
+    },
+}
+
+// —— nav-01: Search Everywhere —— wire payload types.
+//
+// Wire projections of the sub-1 `crate::search` hit types. The search module
+// stays protocol-free by design (sub-1 froze its types without serde/ts-rs
+// derives); the serialization boundary is here, in the same file as the
+// protocol enums (Q2 ruling), with the same derive combination as
+// `IoStage`/`IoErrorCode`.
+
+/// Wire projection of `crate::search::SymbolKind` (P0: 5 type kinds + 3 member
+/// kinds). Fieldless variants serialize as plain strings (same style as
+/// `ThemeMode`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(feature = "protocol", derive(serde::Serialize, serde::Deserialize, ts_rs::TS))]
+pub enum SearchSymbolKind {
+    Class,
+    Interface,
+    Struct,
+    Record,
+    Enum,
+    Method,
+    Property,
+    Field,
+}
+
+impl From<crate::search::SymbolKind> for SearchSymbolKind {
+    fn from(kind: crate::search::SymbolKind) -> Self {
+        match kind {
+            crate::search::SymbolKind::Class => Self::Class,
+            crate::search::SymbolKind::Interface => Self::Interface,
+            crate::search::SymbolKind::Struct => Self::Struct,
+            crate::search::SymbolKind::Record => Self::Record,
+            crate::search::SymbolKind::Enum => Self::Enum,
+            crate::search::SymbolKind::Method => Self::Method,
+            crate::search::SymbolKind::Property => Self::Property,
+            crate::search::SymbolKind::Field => Self::Field,
+        }
+    }
+}
+
+/// Wire projection of `crate::search::FileHit`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(feature = "protocol", derive(serde::Serialize, serde::Deserialize, ts_rs::TS))]
+pub struct SearchFileHit {
+    pub score: i64,
+    pub relative_path: String,
+    pub absolute_path: PathBuf,
+}
+
+impl From<&crate::search::FileHit> for SearchFileHit {
+    fn from(hit: &crate::search::FileHit) -> Self {
+        Self {
+            score: hit.score,
+            relative_path: hit.relative_path.clone(),
+            absolute_path: hit.absolute_path.clone(),
+        }
+    }
+}
+
+/// Wire projection of `crate::search::SymbolHit`. `start_line` is 0-based and
+/// `start_byte` is a UTF-8 byte offset (same convention as the edit module).
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(feature = "protocol", derive(serde::Serialize, serde::Deserialize, ts_rs::TS))]
+pub struct SearchSymbolHit {
+    pub score: i64,
+    pub name: String,
+    pub kind: SearchSymbolKind,
+    pub relative_path: String,
+    pub absolute_path: PathBuf,
+    pub start_line: usize,
+    pub start_byte: usize,
+}
+
+impl From<&crate::search::SymbolHit> for SearchSymbolHit {
+    fn from(hit: &crate::search::SymbolHit) -> Self {
+        Self {
+            score: hit.score,
+            name: hit.name.clone(),
+            kind: SearchSymbolKind::from(hit.kind),
+            relative_path: hit.relative_path.clone(),
+            absolute_path: hit.absolute_path.clone(),
+            start_line: hit.start_line,
+            start_byte: hit.start_byte,
+        }
+    }
 }
 
 pub(crate) fn io_error_code(err: &std::io::Error) -> IoErrorCode {
@@ -421,5 +530,75 @@ mod tests {
         assert!(is_sharing_violation(&std::io::Error::from_raw_os_error(32)));
         let denied = std::io::Error::from_raw_os_error(5);
         assert!(!is_sharing_violation(&denied));
+    }
+
+    // —— nav-01: Search Everywhere —— wire projection tests.
+    //
+    // (The serde shape assertions — `SearchSymbolKind` bare strings and the
+    // `SearchEverywhereResults` round trip — live in the protocol crate's
+    // contract tests, the only place with `serde_json` available: core's
+    // Cargo.toml must stay untouched.)
+
+    fn sample_file_hit() -> crate::search::FileHit {
+        crate::search::FileHit {
+            score: 130,
+            relative_path: "src/Alpha.cs".to_string(),
+            absolute_path: PathBuf::from("C:/demo/src/Alpha.cs"),
+        }
+    }
+
+    fn sample_symbol_hit() -> crate::search::SymbolHit {
+        crate::search::SymbolHit {
+            score: 130,
+            name: "Alpha".to_string(),
+            kind: crate::search::SymbolKind::Class,
+            relative_path: "src/Alpha.cs".to_string(),
+            absolute_path: PathBuf::from("C:/demo/src/Alpha.cs"),
+            start_line: 0,
+            start_byte: 7,
+        }
+    }
+
+    #[test]
+    fn wire_file_hit_projection_maps_every_field() {
+        let wire = SearchFileHit::from(&sample_file_hit());
+        assert_eq!(wire.score, 130);
+        assert_eq!(wire.relative_path, "src/Alpha.cs");
+        assert_eq!(wire.absolute_path, PathBuf::from("C:/demo/src/Alpha.cs"));
+    }
+
+    #[test]
+    fn wire_symbol_hit_projection_maps_every_field() {
+        let wire = SearchSymbolHit::from(&sample_symbol_hit());
+        assert_eq!(wire.score, 130);
+        assert_eq!(wire.name, "Alpha");
+        assert_eq!(wire.kind, SearchSymbolKind::Class);
+        assert_eq!(wire.relative_path, "src/Alpha.cs");
+        assert_eq!(wire.absolute_path, PathBuf::from("C:/demo/src/Alpha.cs"));
+        assert_eq!(wire.start_line, 0);
+        assert_eq!(wire.start_byte, 7);
+    }
+
+    #[test]
+    fn wire_symbol_kind_maps_all_eight_variants() {
+        let pairs = [
+            (crate::search::SymbolKind::Class, SearchSymbolKind::Class),
+            (
+                crate::search::SymbolKind::Interface,
+                SearchSymbolKind::Interface,
+            ),
+            (crate::search::SymbolKind::Struct, SearchSymbolKind::Struct),
+            (crate::search::SymbolKind::Record, SearchSymbolKind::Record),
+            (crate::search::SymbolKind::Enum, SearchSymbolKind::Enum),
+            (crate::search::SymbolKind::Method, SearchSymbolKind::Method),
+            (
+                crate::search::SymbolKind::Property,
+                SearchSymbolKind::Property,
+            ),
+            (crate::search::SymbolKind::Field, SearchSymbolKind::Field),
+        ];
+        for (core_kind, wire_kind) in pairs {
+            assert_eq!(SearchSymbolKind::from(core_kind), wire_kind);
+        }
     }
 }

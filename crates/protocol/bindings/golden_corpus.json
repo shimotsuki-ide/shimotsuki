@@ -1,5 +1,5 @@
 {
-  "comment": "Golden corpus for the ED-01 EditorCommandProtocol (sub-5). One representative JSON sample per CoreCommand (40) / CoreEvent (20) variant, in serde externally-tagged compact form. Contract tests in crates/protocol/src/ed01.rs assert: coverage of all variants, serde round-trip byte-equality, and u128 timestamp losslessness. Generated TS bindings live in ed01.d.ts (one-way generation, do not hand-edit).",
+  "comment": "Golden corpus for the ED-01 EditorCommandProtocol (sub-5). One representative JSON sample per CoreCommand (41) / CoreEvent (21) variant, in serde externally-tagged compact form. Contract tests in crates/protocol/src/ed01.rs assert: coverage of all variants, serde round-trip byte-equality, and u128 timestamp losslessness. Generated TS bindings live in ed01.d.ts (one-way generation, do not hand-edit).",
   "commands": [
     {"OpenFile": {"path": "C:/demo/main.cs"}},
     "SaveFile",
@@ -40,7 +40,8 @@
     {"QueryViewportSlice": {"first_visible_line": 0, "visible_lines": 200}},
     {"QueryHighlightSpans": {"first_line": 0, "line_count": 200}},
     {"SetTheme": {"theme": "Dark"}},
-    {"SetHighlightEnabled": {"enabled": false}}
+    {"SetHighlightEnabled": {"enabled": false}},
+    {"SearchEverywhere": {"query": "Alpha", "limit": 20, "root": "C:/demo"}}
   ],
   "events": [
     {"FileLoaded": {"path": "C:/demo/main.cs", "has_bom": true, "line_count": 1200, "is_readonly": false, "dominant_line_ending": "CrLf"}},
@@ -62,6 +63,7 @@
     {"FindResult": {"options": {"query": "TODO", "case_sensitive": false, "whole_word": true, "regex": false, "selection_only": false}, "matches": [{"start": 0, "end": 4}], "total": 1, "truncated": false}},
     {"BracketMatchResult": {"offset": 55, "matched": {"kind": "Brace", "open": {"start": 0, "end": 1}, "close": {"start": 10, "end": 11}, "status": "Matched", "truncated": false}}},
     {"HighlightSpansReady": {"first_line": 0, "last_line": 199, "spans": [{"start_byte": 0, "end_byte": 9, "slot": "keyword.control"}], "truncated": false}},
-    {"ThemeChanged": {"theme": "Light", "palette": {"mode": "Light", "slots": {"keyword":{"r":208,"g":208,"b":208}, "keyword.control":{"r":202,"g":202,"b":202}, "keyword.type":{"r":196,"g":196,"b":196}, "operator":{"r":190,"g":190,"b":190}, "string":{"r":184,"g":184,"b":184}, "string.escape":{"r":178,"g":178,"b":178}, "number":{"r":172,"g":172,"b":172}, "boolean":{"r":166,"g":166,"b":166}, "constant":{"r":160,"g":160,"b":160}, "comment":{"r":154,"g":154,"b":154}, "comment.documentation":{"r":148,"g":148,"b":148}, "function":{"r":142,"g":142,"b":142}, "function.call":{"r":136,"g":136,"b":136}, "type":{"r":130,"g":130,"b":130}, "type.builtin":{"r":124,"g":124,"b":124}, "variable":{"r":118,"g":118,"b":118}, "variable.builtin":{"r":112,"g":112,"b":112}, "variable.parameter":{"r":106,"g":106,"b":106}, "property":{"r":100,"g":100,"b":100}, "tag":{"r":94,"g":94,"b":94}, "attribute":{"r":88,"g":88,"b":88}, "label":{"r":82,"g":82,"b":82}, "markup.heading":{"r":76,"g":76,"b":76}, "markup.link":{"r":70,"g":70,"b":70}, "markup.emphasis":{"r":64,"g":64,"b":64}, "markup.raw":{"r":58,"g":58,"b":58}, "punctuation":{"r":52,"g":52,"b":52}}}}}
+    {"ThemeChanged": {"theme": "Light", "palette": {"mode": "Light", "slots": {"keyword":{"r":208,"g":208,"b":208}, "keyword.control":{"r":202,"g":202,"b":202}, "keyword.type":{"r":196,"g":196,"b":196}, "operator":{"r":190,"g":190,"b":190}, "string":{"r":184,"g":184,"b":184}, "string.escape":{"r":178,"g":178,"b":178}, "number":{"r":172,"g":172,"b":172}, "boolean":{"r":166,"g":166,"b":166}, "constant":{"r":160,"g":160,"b":160}, "comment":{"r":154,"g":154,"b":154}, "comment.documentation":{"r":148,"g":148,"b":148}, "function":{"r":142,"g":142,"b":142}, "function.call":{"r":136,"g":136,"b":136}, "type":{"r":130,"g":130,"b":130}, "type.builtin":{"r":124,"g":124,"b":124}, "variable":{"r":118,"g":118,"b":118}, "variable.builtin":{"r":112,"g":112,"b":112}, "variable.parameter":{"r":106,"g":106,"b":106}, "property":{"r":100,"g":100,"b":100}, "tag":{"r":94,"g":94,"b":94}, "attribute":{"r":88,"g":88,"b":88}, "label":{"r":82,"g":82,"b":82}, "markup.heading":{"r":76,"g":76,"b":76}, "markup.link":{"r":70,"g":70,"b":70}, "markup.emphasis":{"r":64,"g":64,"b":64}, "markup.raw":{"r":58,"g":58,"b":58}, "punctuation":{"r":52,"g":52,"b":52}}}}},
+    {"SearchEverywhereResults": {"query": "Alpha", "files": [{"score": 130, "relative_path": "src/Alpha.cs", "absolute_path": "C:/demo/src/Alpha.cs"}], "symbols": [{"score": 130, "name": "Alpha", "kind": "Class", "relative_path": "src/Alpha.cs", "absolute_path": "C:/demo/src/Alpha.cs", "start_line": 0, "start_byte": 0}], "truncated": false}}
   ]
 }

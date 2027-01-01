@@ -15,6 +15,17 @@ import { describe, expect, it } from "vitest";
 import type { CoreCommand, CoreEvent, LatencyStats } from "../../../crates/protocol/bindings/ed01";
 import { FrontendInputBridge } from "./editor_input";
 import {
+  DEBOUNCE_MS,
+  LIMIT,
+  SHIFT_DOUBLE_WINDOW_MS,
+  DirtyTracker,
+  flattenResults,
+  formatSymbolRow,
+  isStaleResponse,
+  moveSelection,
+  registerShiftPress,
+} from "./search_everywhere";
+import {
   applyChrome,
   applyStrings,
   byteToUtf16Map,
@@ -50,6 +61,8 @@ const COMMAND_VARIANTS = [
   "QueryBracketMatch", "JumpToMatchingBracket",
   "SetViewport", "ReportRenderSubmitted", "QueryLatencyStats", "QueryViewportSlice",
   "QueryHighlightSpans", "SetTheme", "SetHighlightEnabled",
+  // —— nav-01 ——
+  "SearchEverywhere",
 ];
 
 const EVENT_VARIANTS = [
@@ -59,6 +72,8 @@ const EVENT_VARIANTS = [
   "FoldingChanged", "LargeFileModeChanged", "ViewportSliceReady",
   "FoldingDelta", "LatencyStatsReport", "FindResult", "BracketMatchResult",
   "HighlightSpansReady", "ThemeChanged",
+  // —— nav-01 ——
+  "SearchEverywhereResults",
 ];
 
 function variantName(sample: unknown): string {
@@ -137,6 +152,42 @@ function validate(value: unknown, expected: string, path: string): void {
     }
     return;
   }
+  if (expected === "SearchFileHit") {
+    const obj = value as Record<string, unknown>;
+    expect(obj, path).toHaveProperty("score");
+    expect(obj, path).toHaveProperty("relative_path");
+    expect(obj, path).toHaveProperty("absolute_path");
+    validate(obj.score, "bigint", `${path}.score`); // i64 → bigint wire ruling
+    validate(obj.relative_path, "string", `${path}.relative_path`);
+    validate(obj.absolute_path, "string", `${path}.absolute_path`);
+    return;
+  }
+  if (expected === "SearchSymbolHit") {
+    const obj = value as Record<string, unknown>;
+    expect(obj, path).toHaveProperty("score");
+    expect(obj, path).toHaveProperty("name");
+    expect(obj, path).toHaveProperty("kind");
+    expect(obj, path).toHaveProperty("relative_path");
+    expect(obj, path).toHaveProperty("absolute_path");
+    expect(obj, path).toHaveProperty("start_line");
+    expect(obj, path).toHaveProperty("start_byte");
+    validate(obj.score, "bigint", `${path}.score`);
+    validate(obj.name, "string", `${path}.name`);
+    validate(obj.kind, "SearchSymbolKind", `${path}.kind`);
+    validate(obj.relative_path, "string", `${path}.relative_path`);
+    validate(obj.absolute_path, "string", `${path}.absolute_path`);
+    validate(obj.start_line, "number", `${path}.start_line`); // 0-based
+    validate(obj.start_byte, "number", `${path}.start_byte`);
+    return;
+  }
+  if (expected === "SearchSymbolKind") {
+    // ts-rs enum → bare string on the wire; frozen 8-variant set (nav-01).
+    const kinds = [
+      "Class", "Interface", "Struct", "Record", "Enum", "Method", "Property", "Field",
+    ];
+    expect(kinds, path).toContain(value);
+    return;
+  }
   if (expected === "?") {
     return; // Option<T>/unknown payloads — presence checked by variant rules
   }
@@ -165,6 +216,8 @@ const COMMAND_SHAPES: Record<string, Array<[string, string]>> = {
   QueryHighlightSpans: [["first_line", "number"], ["line_count", "number"]],
   SetTheme: [["theme", "ThemeMode"]],
   SetHighlightEnabled: [["enabled", "boolean"]],
+  // —— nav-01 ——
+  SearchEverywhere: [["query", "string"], ["limit", "number"], ["root", "?"]],
 };
 
 const EVENT_SHAPES: Record<string, Array<[string, string]>> = {
@@ -189,6 +242,13 @@ const EVENT_SHAPES: Record<string, Array<[string, string]>> = {
     ["spans", "Array<HighlightSpanWire>"], ["truncated", "boolean"],
   ],
   ThemeChanged: [["theme", "ThemeMode"], ["palette", "ThemePalette"]],
+  // —— nav-01 ——
+  SearchEverywhereResults: [
+    ["query", "string"],
+    ["files", "Array<SearchFileHit>"],
+    ["symbols", "Array<SearchSymbolHit>"],
+    ["truncated", "boolean"],
+  ],
 };
 
 function checkShapes(
@@ -215,21 +275,21 @@ function checkShapes(
 }
 
 describe("plan-A golden corpus contract", () => {
-  it("covers exactly 40 commands and 20 events", () => {
-    expect(corpus.commands).toHaveLength(40);
-    expect(corpus.events).toHaveLength(20);
+  it("covers exactly 41 commands and 21 events", () => {
+    expect(corpus.commands).toHaveLength(41);
+    expect(corpus.events).toHaveLength(21);
   });
 
   it("commands match the frozen variant set and shapes", () => {
     checkShapes(corpus.commands, COMMAND_VARIANTS, COMMAND_SHAPES);
     const commands = corpus.commands as CoreCommand[];
-    expect(commands.length).toBe(40);
+    expect(commands.length).toBe(41);
   });
 
   it("events match the frozen variant set and shapes", () => {
     checkShapes(corpus.events, EVENT_VARIANTS, EVENT_SHAPES);
     const events = corpus.events as CoreEvent[];
-    expect(events.length).toBe(20);
+    expect(events.length).toBe(21);
   });
 
   it("samples survive a JS JSON round-trip byte-identically", () => {
@@ -482,7 +542,7 @@ describe("ED-04 read-only ui_theme.json resource and chrome/string externalizati
     strings: { zh_cn: Record<string, string> };
   };
 
-  it("ships 12 identical chrome keys with distinct light/dark #RRGGBB values and 18 non-empty strings", () => {
+  it("ships 12 identical chrome keys with distinct light/dark #RRGGBB values and 24 non-empty strings", () => {
     const lightKeys = Object.keys(uiTheme.chrome.light).sort();
     const darkKeys = Object.keys(uiTheme.chrome.dark).sort();
     expect(lightKeys).toHaveLength(12);
@@ -493,7 +553,7 @@ describe("ED-04 read-only ui_theme.json resource and chrome/string externalizati
       expect(uiTheme.chrome.dark[key]).not.toBe(uiTheme.chrome.light[key]);
     }
     const stringKeys = Object.keys(uiTheme.strings.zh_cn);
-    expect(stringKeys).toHaveLength(18);
+    expect(stringKeys).toHaveLength(24);
     for (const key of stringKeys) {
       expect(uiTheme.strings.zh_cn[key].length).toBeGreaterThan(0);
     }
@@ -566,5 +626,166 @@ describe("ED-04 read-only ui_theme.json resource and chrome/string externalizati
     expect(codeLines.join("\n")).not.toMatch(/[\u4e00-\u9fff]/);
     expect(applyChrome).toBeTypeOf("function");
     expect(applyStrings).toBeTypeOf("function");
+  });
+});
+
+describe("nav-01 Search Everywhere popup pure functions and wiring (sub-3)", () => {
+  const searchEverywhereSource = readFileSync(
+    resolve(process.cwd(), "src/search_everywhere.ts"),
+    "utf-8",
+  );
+  const mainSource = readFileSync(resolve(process.cwd(), "src/main.ts"), "utf-8");
+  const uiTheme = JSON.parse(
+    readFileSync(resolve(process.cwd(), "../../resources/ui_theme.json"), "utf-8"),
+  ) as { strings: { zh_cn: Record<string, string> } };
+
+  const fileHit = {
+    score: 12n, // ts-rs declares u64/i64 as bigint; wire JSON numbers accepted
+    relative_path: "Assets/Scripts/Player.cs",
+    absolute_path: "C:/ws/Assets/Scripts/Player.cs",
+  };
+  const symbolHit = {
+    score: 7n,
+    name: "Player",
+    kind: "Class" as const,
+    relative_path: "Assets/Scripts/Player.cs",
+    absolute_path: "C:/ws/Assets/Scripts/Player.cs",
+    start_line: 41,
+    start_byte: 512,
+  };
+
+  it("keeps the frozen DD constants (debounce 100ms, limit 20, double-shift window 300ms)", () => {
+    expect(DEBOUNCE_MS).toBe(100);
+    expect(LIMIT).toBe(20);
+    expect(SHIFT_DOUBLE_WINDOW_MS).toBe(300);
+  });
+
+  it("DirtyTracker: load resets, edits go dirty, save anchors, edit-after-save re-dirties", () => {
+    const tracker = new DirtyTracker();
+    expect(tracker.isDirty()).toBe(false); // nothing loaded yet
+    tracker.onFileLoaded();
+    expect(tracker.isDirty()).toBe(false); // clean baseline (FileLoaded reset)
+    tracker.onTextChanged(5);
+    expect(tracker.isDirty()).toBe(true); // content mutation (revision bump)
+    tracker.onFileSaved();
+    expect(tracker.isDirty()).toBe(false); // saved fingerprint anchored
+    tracker.onTextChanged(6);
+    expect(tracker.isDirty()).toBe(true); // edited again after save
+    tracker.onFileLoaded();
+    expect(tracker.isDirty()).toBe(false); // new document resets to clean
+  });
+
+  it("DirtyTracker fail-safe direction: revision drift past the save anchor reads dirty (extra save, never silent drop)", () => {
+    const tracker = new DirtyTracker();
+    tracker.onFileLoaded();
+    tracker.onTextChanged(10);
+    tracker.onFileSaved();
+    // Pure IME cancel / undo back to the savepoint: bytes match the saved
+    // content but revision moved on → dirty → one harmless no-op save.
+    tracker.onTextChanged(11);
+    expect(tracker.isDirty()).toBe(true);
+  });
+
+  it("registerShiftPress toggles only for two presses inside the 300ms window", () => {
+    const first = registerShiftPress(null, 1000);
+    expect(first).toEqual({ toggle: false, last: 1000 });
+    const inside = registerShiftPress(first.last, 1000 + SHIFT_DOUBLE_WINDOW_MS);
+    expect(inside.toggle).toBe(true); // exactly at the window boundary
+    const outside = registerShiftPress(null, 500);
+    const second = registerShiftPress(outside.last, 500 + SHIFT_DOUBLE_WINDOW_MS + 1);
+    expect(second.toggle).toBe(false); // one millisecond past the window
+    // The accumulator resets after a toggle: the next press starts a fresh pair.
+    const after = registerShiftPress(inside.last, 1000 + SHIFT_DOUBLE_WINDOW_MS + 10);
+    expect(after.toggle).toBe(false);
+  });
+
+  it("moveSelection wraps across group boundaries, holds a single result, clamps out-of-range", () => {
+    expect(moveSelection(0, 5, -1)).toBe(4); // first ↑ → last
+    expect(moveSelection(4, 5, 1)).toBe(0); // last ↓ → first
+    expect(moveSelection(2, 5, 1)).toBe(3);
+    expect(moveSelection(0, 1, -1)).toBe(0); // single result never moves
+    expect(moveSelection(0, 1, 1)).toBe(0);
+    expect(moveSelection(0, 0, 1)).toBe(0); // empty list → nothing selectable
+    expect(moveSelection(7, 3, 1)).toBe(0); // clamped to last, then wraps to first
+    expect(moveSelection(-2, 3, -1)).toBe(2); // clamped to first, then wraps to last
+  });
+
+  it("formatSymbolRow shows name · kind · path:line with 1-based display line", () => {
+    expect(formatSymbolRow(symbolHit)).toBe("Player · Class · Assets/Scripts/Player.cs:42");
+  });
+
+  it("isStaleResponse discards responses whose echoed query differs from the current one", () => {
+    expect(isStaleResponse("old query", "new query")).toBe(true);
+    expect(isStaleResponse("same", "same")).toBe(false);
+  });
+
+  it("flattenResults keeps files first, symbols second, with continuous cross-group indices", () => {
+    const flat = flattenResults({ files: [fileHit], symbols: [symbolHit] });
+    expect(flat.map((entry) => entry.index)).toEqual([0, 1]);
+    expect(flat.map((entry) => entry.kind)).toEqual(["file", "symbol"]);
+    expect(flat[0].hit).toEqual(fileHit);
+    expect(flat[1].hit).toEqual(symbolHit);
+  });
+
+  it("all six search_everywhere_* keys exist, are non-empty, and carry no {param} placeholders", () => {
+    const keys = Object.keys(uiTheme.strings.zh_cn)
+      .filter((key) => key.startsWith("search_everywhere_"))
+      .sort();
+    expect(keys).toEqual([
+      "search_everywhere_empty_hint",
+      "search_everywhere_files_group",
+      "search_everywhere_key_hints",
+      "search_everywhere_no_results",
+      "search_everywhere_placeholder",
+      "search_everywhere_symbols_group",
+    ]);
+    for (const key of keys) {
+      expect(uiTheme.strings.zh_cn[key].length).toBeGreaterThan(0);
+      expect(uiTheme.strings.zh_cn[key]).not.toMatch(/\{\w+\}/);
+    }
+  });
+
+  it("popup module imports protocol types only from bindings and never bypasses the bridge", () => {
+    expect(searchEverywhereSource).toContain('from "../../../crates/protocol/bindings/ed01"');
+    expect(searchEverywhereSource).not.toContain("@tauri-apps/api");
+    expect(searchEverywhereSource).not.toContain("import { invoke");
+    // SC-5: no hardcoded CJK or hex colors in popup source (comment lines excluded).
+    const codeLines = searchEverywhereSource
+      .split(/\r?\n/)
+      .filter(
+        (line) =>
+          !line.trimStart().startsWith("//") &&
+          !line.trimStart().startsWith("/*") &&
+          !line.trimStart().startsWith("*"),
+      );
+    expect(codeLines.join("\n")).not.toMatch(/[\u4e00-\u9fff]/);
+    expect(searchEverywhereSource).not.toMatch(/#[0-9A-Fa-f]{6}/);
+    expect(searchEverywhereSource).not.toContain("localStorage");
+    expect(searchEverywhereSource).not.toContain("readFileSync");
+  });
+
+  it("main.ts wiring: dirty gate precedes every search-driven openFile; root never shrinks", () => {
+    expect(mainSource).toContain('from "./search_everywhere"');
+    expect(mainSource).not.toContain("@tauri-apps/api");
+    expect(mainSource).not.toContain("import { invoke");
+    const fnStart = mainSource.indexOf("async function openSearchResult");
+    expect(fnStart).toBeGreaterThan(0);
+    const fnEnd = mainSource.indexOf("\n}", fnStart);
+    expect(fnEnd).toBeGreaterThan(fnStart);
+    const fn = mainSource.slice(fnStart, fnEnd);
+    // S0 (DD-1): isDirty → saveFile (exact Ctrl+S path) → abort on failure.
+    expect(fn).toContain("dirtyTracker.isDirty()");
+    expect(fn.indexOf("dirtyTracker.isDirty()")).toBeLessThan(fn.indexOf("openFile("));
+    expect(fn).toContain("bridge.saveFile()");
+    expect(fn).toContain("return false");
+    // DD-2/DD-3: the popup's open always passes update_root=false.
+    expect(fn).toContain("openFile(entry.hit.absolute_path, false)");
+  });
+
+  it("main.ts handleEvents feeds SearchEverywhereResults to the popup and DirtyTracker anchors", () => {
+    expect(mainSource).toContain('searchPopup?.onResults(event.SearchEverywhereResults)');
+    expect(mainSource).toContain("dirtyTracker.onTextChanged(");
+    expect(mainSource).toContain("dirtyTracker.onFileSaved()");
+    expect(mainSource).toContain("dirtyTracker.onFileLoaded()");
   });
 });

@@ -3,6 +3,7 @@
 //! `CoreEvent`s are pushed to the frontend over Tauri's event system from the
 //! core mpsc receiver thread. No core protocol variant is modified here.
 
+use std::path::PathBuf;
 use std::sync::{mpsc, Mutex};
 
 use shimotsuki_core::{
@@ -13,6 +14,11 @@ use tauri::Emitter;
 
 pub struct AppState {
     document: Mutex<Document>,
+    /// Workspace root for SearchEverywhere (nav-01 DD-2): level-2 of the
+    /// frozen `resolve_root` contract — "parent of the last explicitly opened
+    /// file". Recorded on successful startup-CLI open and `open_file` (unless
+    /// the caller passes `update_root = false`); `None` → frontend empty state.
+    workspace_root: Mutex<Option<PathBuf>>,
     /// Startup events from `Document::open_file` held until the first
     /// `execute_command` (WebView has attached by then), so the persisted
     /// `ThemeChanged` is never lost to a too-early `handle.emit`.
@@ -38,14 +44,47 @@ fn open_document(path: &str) -> Result<(Document, Vec<CoreEvent>), String> {
 
 /// Host command mirroring `CoreCommand::OpenFile` (kept typed: opening swaps
 /// the whole document, which is host state, not a per-buffer edit).
+///
+/// `update_root` (nav-01 DD-2/DD-3): when `Some(false)` the workspace root is
+/// left untouched — the search popup always passes `false` so opening a result
+/// inside a subdirectory cannot shrink the search scope (root-shrink trap).
 #[tauri::command]
-fn open_file(state: tauri::State<'_, AppState>, path: String) -> Result<Vec<CoreEvent>, String> {
+fn open_file(
+    state: tauri::State<'_, AppState>,
+    path: String,
+    update_root: Option<bool>,
+) -> Result<Vec<CoreEvent>, String> {
     let (document, events) = open_document(&path)?;
     *state
         .document
         .lock()
         .map_err(|_| "document mutex poisoned".to_string())? = document;
+    if update_root.unwrap_or(true) {
+        record_workspace_root(state.inner(), &path);
+    }
     Ok(events)
+}
+
+/// Records the parent directory of `path` as the workspace root (best effort:
+/// a poisoned mutex must never fail an unrelated open). `None` when the file
+/// has no parent (e.g. a bare temp fixture path).
+fn record_workspace_root(state: &AppState, path: &str) {
+    let root = std::path::Path::new(path).parent().map(|p| p.to_path_buf());
+    if let Ok(mut guard) = state.workspace_root.lock() {
+        *guard = root;
+    }
+}
+
+/// Current workspace root for `SearchEverywhere.root` (nav-01 DD-2). `None`
+/// means "no workspace" — the frontend forwards it verbatim and core returns
+/// empty lanes (frozen contract, core-authoritative path resolution).
+#[tauri::command]
+fn workspace_root(state: tauri::State<'_, AppState>) -> Result<Option<String>, String> {
+    let guard = state
+        .workspace_root
+        .lock()
+        .map_err(|_| "workspace root mutex poisoned".to_string())?;
+    Ok(guard.as_ref().map(|root| root.display().to_string()))
 }
 
 /// Forward a frozen `CoreCommand` to `Document::execute` verbatim.
@@ -136,15 +175,23 @@ fn _protocol_touch(_: Option<(LargeFileMode, LargeFilePolicy, ReadOnlyReason)>) 
 
 pub fn run() {
     let (tx, rx) = mpsc::channel::<CoreEvent>();
-    let (document, startup_events) = match std::env::args().nth(1) {
+    let (document, startup_events, initial_workspace_root) = match std::env::args().nth(1) {
         Some(path) => match open_document(&path) {
-            Ok((doc, events)) => (doc, events),
+            Ok((doc, events)) => {
+                // Successful CLI open → level-2 workspace root (nav-01 DD-2).
+                let root = std::path::Path::new(&path).parent().map(|p| p.to_path_buf());
+                (doc, events, root)
+            }
             Err(err) => {
                 eprintln!("failed to open '{path}': {err}; starting with scratch document");
-                scratch_document()
+                let (doc, events) = scratch_document();
+                (doc, events, None)
             }
         },
-        None => scratch_document(),
+        None => {
+            let (doc, events) = scratch_document();
+            (doc, events, None)
+        }
     };
     // Document::with_event_sender keeps the receiver side in the host.
     let document = document.with_event_sender(tx);
@@ -152,6 +199,7 @@ pub fn run() {
     tauri::Builder::default()
         .manage(AppState {
             document: Mutex::new(document),
+            workspace_root: Mutex::new(initial_workspace_root),
             startup_events: Mutex::new(startup_events),
         })
         .setup(|app| {
@@ -166,6 +214,7 @@ pub fn run() {
         })
         .invoke_handler(tauri::generate_handler![
             open_file,
+            workspace_root,
             execute_command,
             begin_input,
             viewport_slice,
